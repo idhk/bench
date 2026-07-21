@@ -227,11 +227,15 @@ def _dependency_identity(app) -> tuple:
 		and getattr(app, "git_url", None) is None
 	):
 		return ("local", os.path.realpath(os.fspath(app.mount_path)), ref)
+	namespace = tuple(getattr(app, "namespace", ()))
+	if not namespace:
+		org = getattr(app, "org", "")
+		namespace = tuple(component for component in str(org).split("/") if component)
 	return (
 		"remote",
 		str(getattr(app, "remote_server", "")).casefold(),
 		getattr(app, "remote_port", None),
-		tuple(getattr(app, "namespace", ())),
+		namespace,
 		getattr(app, "repo", None),
 		ref,
 	)
@@ -361,6 +365,9 @@ class AppMeta:
 	def _setup_details_from_name_tag(self):
 		using_cached = bool(self.cache_key)
 		self.org, self.repo, self.tag = fetch_details_from_tag(self.name, using_cached)
+		self.namespace = tuple(
+			component for component in self.org.split("/") if component
+		)
 		self.tag = self.tag or self.branch
 
 	def __setup_details_from_git(self, url=None):

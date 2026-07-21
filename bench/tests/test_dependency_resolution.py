@@ -148,6 +148,59 @@ def test_resolution_plan_rejects_same_name_with_different_identity(
 	assert secret not in repr(error.value)
 
 
+def test_real_name_tags_with_different_orgs_are_identity_conflicts(monkeypatch):
+	graph = {
+		"root-org/root@main": [
+			"org-one/shared@main",
+			"org-two/shared@main",
+		],
+		"org-one/shared@main": [],
+		"org-two/shared@main": [],
+	}
+	App.cache_clear()
+	monkeypatch.setattr(
+		App.__wrapped__, "_get_dependencies", lambda app: graph[app.name]
+	)
+	monkeypatch.setattr(app_module, "is_valid_frappe_branch", lambda *_args: None)
+	root = App("root-org/root@main", bench=None)
+
+	with pytest.raises(DependencyResolutionError):
+		app_module.make_resolution_plan(root, None)
+
+	App.cache_clear()
+
+
+def test_real_name_tag_same_identity_diamond_resolves_once(monkeypatch):
+	graph = {
+		"root-org/root@main": ["org/left@main", "org/right@main"],
+		"org/left@main": ["org/shared@main"],
+		"org/right@main": ["org/shared@main"],
+		"org/shared@main": [],
+	}
+	calls = {}
+	validated = []
+
+	def dependencies(app):
+		calls[app.name] = calls.get(app.name, 0) + 1
+		return graph[app.name]
+
+	App.cache_clear()
+	monkeypatch.setattr(App.__wrapped__, "_get_dependencies", dependencies)
+	monkeypatch.setattr(
+		app_module,
+		"is_valid_frappe_branch",
+		lambda url, branch: validated.append((url, branch)),
+	)
+	root = App("root-org/root@main", bench=None)
+
+	resolution = app_module.make_resolution_plan(root, None)
+
+	assert list(resolution) == ["shared", "left", "right", "root"]
+	assert calls["org/shared@main"] == 1
+	assert sum("/shared.git" in url for url, _branch in validated) == 1
+	App.cache_clear()
+
+
 def test_get_app_resolution_display_uses_canonical_safe_labels(
 	tmp_path, monkeypatch, capsys
 ):
