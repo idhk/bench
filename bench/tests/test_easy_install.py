@@ -97,7 +97,11 @@ def test_create_site_failure_redacts_log_terminal_and_preserves_execution_argv(
 	assert executed == [
 		(
 			expected_argv,
-			{"check": True, "capture_output": True, "text": True},
+			{
+				"check": True,
+				"stdout": subprocess.DEVNULL,
+				"stderr": subprocess.DEVNULL,
+			},
 		)
 	]
 	assert result is None
@@ -144,8 +148,8 @@ def test_create_site_failure_redacts_raw_and_encoded_semicolon_urls(
 	assert [executed[0][0][index] for index in (12, 14, 16, 18)] == urls
 	assert executed[0][1] == {
 		"check": True,
-		"capture_output": True,
-		"text": True,
+		"stdout": subprocess.DEVNULL,
+		"stderr": subprocess.DEVNULL,
 	}
 	for marker in (
 		"RAW_QUERY_MARKER",
@@ -160,6 +164,62 @@ def test_create_site_failure_redacts_raw_and_encoded_semicolon_urls(
 	assert "https://example.invalid/repo#<redacted>" in terminal
 	assert "https://example.invalid/repo?<redacted>" in log_text
 	assert "https://example.invalid/repo#<redacted>" in log_text
+	assert "Traceback" not in rendered
+
+
+def test_create_site_failure_redacts_prefixed_url_tokens(
+	easy_install_module, tmp_path, monkeypatch, capsys
+):
+	urls = [
+		" https://account:SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=SPACE_QUERY_MARKER",
+		"\thttps://account:TAB_AUTH_MARKER@example.invalid/repo"
+		"?token=TAB_QUERY_MARKER",
+		"\x1bhttps://account:ESC_AUTH_MARKER@example.invalid/repo"
+		"?token=ESC_QUERY_MARKER",
+		"\u2003https://account:UNICODE_SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=UNICODE_SPACE_QUERY_MARKER",
+		"\u200bhttps://account:FORMAT_AUTH_MARKER@example.invalid/repo"
+		"?token=FORMAT_QUERY_MARKER",
+	]
+	executed = []
+
+	def fail(argv, **kwargs):
+		executed.append(argv.copy())
+		raise subprocess.CalledProcessError(29, argv)
+
+	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
+
+	result = easy_install_module.create_site(
+		"site.example",
+		"project-name",
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+		urls,
+	)
+
+	terminal = capsys.readouterr().out
+	log_text = (tmp_path / "easy-install.log").read_text()
+	rendered = terminal + log_text
+	assert result is None
+	assert [executed[0][index] for index in (12, 14, 16, 18, 20)] == urls
+	for marker in (
+		"SPACE_AUTH_MARKER",
+		"SPACE_QUERY_MARKER",
+		"TAB_AUTH_MARKER",
+		"TAB_QUERY_MARKER",
+		"ESC_AUTH_MARKER",
+		"ESC_QUERY_MARKER",
+		"UNICODE_SPACE_AUTH_MARKER",
+		"UNICODE_SPACE_QUERY_MARKER",
+		"FORMAT_AUTH_MARKER",
+		"FORMAT_QUERY_MARKER",
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+	):
+		assert marker not in rendered
+	assert terminal.count("<redacted>") >= 7
+	assert log_text.count("<redacted>") >= 7
 	assert "Traceback" not in rendered
 
 
@@ -206,7 +266,7 @@ def test_create_site_failure_never_renders_arbitrary_exception_or_chain(
 
 
 @pytest.mark.parametrize("exit_status", [0, 23])
-def test_create_site_captures_real_child_output_on_success_and_failure(
+def test_create_site_discards_real_child_output_on_success_and_failure(
 	easy_install_module, tmp_path, monkeypatch, capfd, exit_status
 ):
 	stdout_marker = "REAL_CHILD_STDOUT_MARKER"
@@ -249,7 +309,11 @@ def test_create_site_captures_real_child_output_on_success_and_failure(
 	):
 		assert marker not in rendered
 	assert observed_options == [
-		{"check": True, "capture_output": True, "text": True}
+		{
+			"check": True,
+			"stdout": subprocess.DEVNULL,
+			"stderr": subprocess.DEVNULL,
+		}
 	]
 	if exit_status:
 		assert "exit status 23" in captured.out
@@ -349,6 +413,45 @@ def test_standalone_redactor_matches_shared_url_contract(
 	assert argv == original
 
 
+def test_standalone_redactor_matches_shared_prefixed_url_contract(
+	easy_install_module,
+):
+	argv = [
+		"tool",
+		" https://account:SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=SPACE_QUERY_MARKER",
+		"\thttps://account:TAB_AUTH_MARKER@example.invalid/repo"
+		"?token=TAB_QUERY_MARKER",
+		"\x1bhttps://account:ESC_AUTH_MARKER@example.invalid/repo"
+		"?token=ESC_QUERY_MARKER",
+		"\u2003https://account:UNICODE_SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=UNICODE_SPACE_QUERY_MARKER",
+		"\u200bhttps://account:FORMAT_AUTH_MARKER@example.invalid/repo"
+		"?token=FORMAT_QUERY_MARKER",
+		"https://account:STANDARD_AUTH_MARKER@example.invalid/repo"
+		"?token=STANDARD_QUERY_MARKER&view=summary",
+		"\x1bordinary\targument",
+		"\u200bordinary-format-argument",
+	]
+	expected = [
+		"tool",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"https://<redacted>@example.invalid/repo"
+		"?token=<redacted>&view=summary",
+		"\\x1bordinary\\targument",
+		"\\u200bordinary-format-argument",
+	]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == expected
+	assert easy_install_module._redact_argv(argv) == expected
+	assert argv == original
+
+
 @pytest.mark.parametrize(
 	("argv", "expected"),
 	[
@@ -403,6 +506,13 @@ def test_standalone_redactor_matches_shared_long_option_contract(
 		"ClientSecret",
 		"APIKey",
 		"OAuthToken",
+		"dbrootpassword",
+		"adminpassword",
+		"servicepasswd",
+		"clienttoken",
+		"adminsecret",
+		"servicecredential",
+		"backupcredentials",
 	],
 )
 def test_standalone_redactor_matches_shared_compact_name_contract(
@@ -420,7 +530,16 @@ def test_standalone_redactor_matches_shared_compact_name_contract(
 def test_standalone_redactor_preserves_c08_non_sensitive_names(
 	easy_install_module,
 ):
-	argv = ["tool", "-p", "ordinary-short-value", "--monkey=ordinary-animal"]
+	argv = [
+		"tool",
+		"-p",
+		"ordinary-short-value",
+		"--monkey=ordinary-animal",
+		"--cachekey=ordinary-cache",
+		"--secretary=ordinary-role",
+		"--tokenizer=ordinary-parser",
+		"--passwordless=ordinary-login",
+	]
 	original = argv.copy()
 
 	assert shared_redact_argv(argv) == original
@@ -454,6 +573,44 @@ def test_standalone_redactor_matches_shared_c08_context_vector(
 		"-p",
 		"ordinary-short-value",
 		"--monkey=ordinary-animal",
+	]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == expected
+	assert easy_install_module._redact_argv(argv) == expected
+	assert argv == original
+
+
+def test_standalone_redactor_matches_shared_generic_suffix_context_vector(
+	easy_install_module,
+):
+	argv = [
+		"tool",
+		"--dbrootpassword",
+		"OPTION_SEPARATE_MARKER",
+		"--adminpassword=OPTION_EQUAL_MARKER",
+		"CLIENTTOKEN=ENV_MARKER",
+		"https://example.invalid/repo?adminsecret=QUERY_MARKER&view=summary"
+		"#servicecredential=FRAGMENT_MARKER&section=docs",
+		"--monkey=ordinary-animal",
+		"--cachekey=ordinary-cache",
+		"--secretary=ordinary-role",
+		"--tokenizer=ordinary-parser",
+		"--passwordless=ordinary-login",
+	]
+	expected = [
+		"tool",
+		"--dbrootpassword",
+		"<redacted>",
+		"--adminpassword=<redacted>",
+		"CLIENTTOKEN=<redacted>",
+		"https://example.invalid/repo?adminsecret=<redacted>&view=summary"
+		"#servicecredential=<redacted>&section=docs",
+		"--monkey=ordinary-animal",
+		"--cachekey=ordinary-cache",
+		"--secretary=ordinary-role",
+		"--tokenizer=ordinary-parser",
+		"--passwordless=ordinary-login",
 	]
 	original = argv.copy()
 

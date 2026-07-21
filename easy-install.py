@@ -33,7 +33,7 @@ _SENSITIVE_OPTION_PARTS = {
     "token",
 }
 _SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
-_SENSITIVE_COMPACT_SUFFIXES = {
+_SENSITIVE_COMPACT_SUFFIXES = _SENSITIVE_OPTION_PARTS | {
     "accesskey",
     "accesstoken",
     "apikey",
@@ -114,6 +114,13 @@ def _redact_query_like(value: str) -> str:
 
 
 def _redact_url(value: str) -> str:
+    prefix_length = 0
+    for character in value:
+        if not character.isspace() and unicodedata.category(character)[0] != "C":
+            break
+        prefix_length += 1
+    if prefix_length and _URL_SCHEME_PREFIX.match(value[prefix_length:]):
+        return _REDACTED
     if not _URL_SCHEME_PREFIX.match(value):
         return value
     try:
@@ -804,8 +811,8 @@ def create_site(
         subprocess.run(
             command,
             check=True,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         logging.info("New site creation completed")
     except Exception as error:
