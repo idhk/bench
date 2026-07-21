@@ -893,7 +893,7 @@ def test_get_cmd_output_compat_can_explicitly_return_failed_stdout(tmp_path):
 	assert output == "partial-value"
 
 
-def test_run_playbook_success_returns_zero(tmp_path, monkeypatch):
+def test_run_playbook_success_preserves_implicit_none_return(tmp_path, monkeypatch):
 	test_root = tmp_path.resolve(strict=True)
 	package_root = test_root / "bench-package"
 	playbooks = package_root / "playbooks"
@@ -912,7 +912,7 @@ def test_run_playbook_success_returns_zero(tmp_path, monkeypatch):
 	monkeypatch.setattr(bench, "__path__", [str(package_root)])
 	monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
-	assert run_playbook("site.yml") == 0
+	assert run_playbook("site.yml") is None
 
 
 def test_run_playbook_failure_redacts_sensitive_extra_vars(tmp_path, monkeypatch):
@@ -939,5 +939,6 @@ def test_run_playbook_failure_redacts_sensitive_extra_vars(tmp_path, monkeypatch
 			"site.yml", extra_vars={"admin_password": "VALUE_TO_HIDE"}
 		)
 
+	assert failure.value.returncode == 4
 	assert "VALUE_TO_HIDE" not in str(failure.value)
 	assert "VALUE_TO_HIDE" not in repr(failure.value.cmd)
