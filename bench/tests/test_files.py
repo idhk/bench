@@ -2,6 +2,7 @@ import errno
 import multiprocessing
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -244,13 +245,45 @@ def test_atomic_write_text_uses_same_directory_replace_and_fsyncs(tmp_path, monk
 	assert any(stat.S_ISDIR(mode) for mode in fsync_modes)
 
 
-def test_fsync_directory_propagates_open_permission_error(tmp_path, monkeypatch):
+def test_atomic_write_text_publishes_on_windows_without_opening_directory(
+	tmp_path, monkeypatch
+):
+	test_root = tmp_path.resolve(strict=True)
+	target = test_root / "state.txt"
+	_assert_contained(test_root, target)
+	real_open = os.open
+	directory_opens = []
+
+	def reject_directory_open(path, flags, mode=0o777, *, dir_fd=None):
+		if Path(path) == test_root:
+			directory_opens.append(Path(path))
+			raise OSError(errno.EACCES, "Windows cannot open a directory this way")
+		if dir_fd is None:
+			return real_open(path, flags, mode)
+		return real_open(path, flags, mode, dir_fd=dir_fd)
+
+	monkeypatch.setattr(sys, "platform", "win32")
+	monkeypatch.setattr(files.os, "open", reject_directory_open)
+
+	atomic_write_text(target, "published state", mode=0o640)
+
+	_assert_contained(test_root, target, strict=True)
+	assert target.read_text(encoding="utf-8") == "published state"
+	assert stat.S_IMODE(target.stat().st_mode) == 0o640
+	assert directory_opens == []
+	assert list(test_root.iterdir()) == [target]
+
+
+def test_fsync_directory_on_posix_propagates_open_permission_error(
+	tmp_path, monkeypatch
+):
 	test_root = tmp_path.resolve(strict=True)
 
 	def deny_open(directory, flags):
 		assert Path(directory) == test_root
 		raise OSError(errno.EACCES, "injected directory permission failure")
 
+	monkeypatch.setattr(sys, "platform", "linux")
 	monkeypatch.setattr(files.os, "open", deny_open)
 	with pytest.raises(OSError) as failure:
 		files.fsync_directory(test_root)

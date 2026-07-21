@@ -4,6 +4,7 @@ import errno
 import math
 import os
 import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -42,7 +43,15 @@ def _regular_file_snapshot(path: Path) -> tuple[int, int, int] | None:
 
 
 def fsync_directory(directory: str | os.PathLike[str]) -> None:
-	"""Flush directory metadata when the platform supports directory fsync."""
+	"""Flush directory metadata when the platform supports directory fsync.
+
+	Native Windows cannot portably open directories for ``os.fsync``.  Atomic
+	writes still flush file data before replacement there, but publication has no
+	separate directory-metadata durability barrier.
+	"""
+	if sys.platform == "win32":
+		return
+
 	directory = Path(directory)
 	flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 	unsupported_errors = {
