@@ -1,3 +1,4 @@
+import errno
 import multiprocessing
 import os
 import stat
@@ -22,10 +23,12 @@ def _assert_contained(test_root, candidate, *, strict=False):
 	return canonical_candidate
 
 
-def _acquire_lock_in_child(connection, bench_path, name, timeout):
+def _acquire_lock_in_child(connection, bench_path, name, timeout, location):
 	started = time.monotonic()
 	try:
-		with BenchFileLock(bench_path, name, timeout=timeout):
+		with BenchFileLock(
+			bench_path, name, timeout=timeout, location=location
+		):
 			connection.send(("acquired", time.monotonic() - started))
 	except BenchFileLockTimeout as error:
 		connection.send(
@@ -40,12 +43,12 @@ def _acquire_lock_in_child(connection, bench_path, name, timeout):
 		connection.close()
 
 
-def _run_lock_child(bench_path, name, timeout):
+def _run_lock_child(bench_path, name, timeout, *, location="sites"):
 	context = multiprocessing.get_context("spawn")
 	receiver, sender = context.Pipe(duplex=False)
 	process = context.Process(
 		target=_acquire_lock_in_child,
-		args=(sender, str(bench_path), name, timeout),
+		args=(sender, str(bench_path), name, timeout, location),
 	)
 	process.start()
 	sender.close()
@@ -241,6 +244,57 @@ def test_atomic_write_text_uses_same_directory_replace_and_fsyncs(tmp_path, monk
 	assert any(stat.S_ISDIR(mode) for mode in fsync_modes)
 
 
+def test_fsync_directory_propagates_open_permission_error(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+
+	def deny_open(directory, flags):
+		assert Path(directory) == test_root
+		raise OSError(errno.EACCES, "injected directory permission failure")
+
+	monkeypatch.setattr(files.os, "open", deny_open)
+	with pytest.raises(OSError) as failure:
+		files.fsync_directory(test_root)
+
+	assert failure.value.errno == errno.EACCES
+
+
+def test_fsync_directory_propagates_bad_descriptor_error(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	seen_descriptors = []
+
+	def fail_fsync(file_descriptor):
+		seen_descriptors.append(file_descriptor)
+		assert stat.S_ISDIR(os.fstat(file_descriptor).st_mode)
+		raise OSError(errno.EBADF, "injected bad descriptor failure")
+
+	monkeypatch.setattr(files.os, "fsync", fail_fsync)
+	with pytest.raises(OSError) as failure:
+		files.fsync_directory(test_root)
+
+	assert failure.value.errno == errno.EBADF
+	assert len(seen_descriptors) == 1
+	with pytest.raises(OSError) as closed_descriptor:
+		os.fstat(seen_descriptors[0])
+	assert closed_descriptor.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize(
+	"error_number", sorted({errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL)})
+)
+def test_fsync_directory_allows_explicitly_unsupported_errors(
+	tmp_path, monkeypatch, error_number
+):
+	test_root = tmp_path.resolve(strict=True)
+
+	def unsupported_fsync(file_descriptor):
+		assert stat.S_ISDIR(os.fstat(file_descriptor).st_mode)
+		raise OSError(error_number, "injected unsupported directory fsync")
+
+	monkeypatch.setattr(files.os, "fsync", unsupported_fsync)
+
+	files.fsync_directory(test_root)
+
+
 def test_bench_file_lock_uses_canonical_bench_and_persistent_inode(tmp_path):
 	test_root = tmp_path.resolve(strict=True)
 	bench_path = test_root / "bench"
@@ -252,14 +306,21 @@ def test_bench_file_lock_uses_canonical_bench_and_persistent_inode(tmp_path):
 	bench_alias = bench_path / ".." / bench_path.name
 
 	lock = BenchFileLock(bench_alias, ".state.lock", timeout=0.2)
+	assert lock.location == "sites"
+	assert lock.lock_directory == sites_path.resolve(strict=True)
+	with pytest.raises(RuntimeError, match="not acquired"):
+		lock.revalidate()
 	with lock as acquired:
 		assert acquired is lock
 		assert lock.locked
 		assert lock.bench_path == bench_path.resolve(strict=True)
 		_assert_contained(test_root, lock.lock_path, strict=True)
 		locked_inode = lock.lock_path.stat().st_ino
+		lock.revalidate()
 
 	assert not lock.locked
+	with pytest.raises(RuntimeError, match="not acquired"):
+		lock.revalidate()
 	assert lock.lock_path.exists()
 	assert lock.lock_path.stat().st_ino == locked_inode
 
@@ -288,6 +349,43 @@ def test_bench_file_lock_times_out_cross_process_and_releases(tmp_path):
 	result = _run_lock_child(bench_path, name, 0.5)
 	assert result[0] == "acquired"
 	_assert_contained(test_root, sites_path / name, strict=True)
+
+
+@pytest.mark.skipif(
+	os.name != "posix",
+	reason="root lock cross-process behavior NOT TESTED on Windows",
+)
+def test_bench_file_lock_at_root_survives_sites_replacement(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_path = test_root / "bench"
+	sites_path = bench_path / "sites"
+	retired_sites_path = bench_path / "sites-retired"
+	_assert_contained(test_root, bench_path)
+	bench_path.mkdir()
+	_assert_contained(test_root, sites_path)
+	sites_path.mkdir()
+	name = ".state.lock"
+
+	with BenchFileLock(
+		bench_path, name, timeout=0.5, location="root"
+	) as held_lock:
+		assert held_lock.lock_path == bench_path / name
+		lock_inode = held_lock.lock_path.stat().st_ino
+		held_lock.revalidate()
+
+		sites_path.rename(retired_sites_path)
+		sites_path.mkdir()
+
+		assert held_lock.lock_path.stat().st_ino == lock_inode
+		held_lock.revalidate()
+		result = _run_lock_child(
+			bench_path, name, 0.15, location="root"
+		)
+
+	assert result[0] == "timeout"
+	assert held_lock.lock_path.stat().st_ino == lock_inode
+	result = _run_lock_child(bench_path, name, 0.5, location="root")
+	assert result[0] == "acquired"
 
 
 @pytest.mark.parametrize(
@@ -328,6 +426,77 @@ def test_bench_file_lock_rejects_symlink_inode(tmp_path):
 
 	assert lock_path.is_symlink()
 	assert referent.exists()
+
+
+@pytest.mark.parametrize("replacement_kind", ["missing", "regular", "symlink"])
+def test_bench_file_lock_revalidate_rejects_unlinked_or_replaced_path(
+	tmp_path, replacement_kind
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_path = test_root / "bench"
+	sites_path = bench_path / "sites"
+	bench_path.mkdir()
+	sites_path.mkdir()
+	lock = BenchFileLock(bench_path, ".state.lock", timeout=0.1)
+	lock.acquire()
+	try:
+		lock.lock_path.unlink()
+		if replacement_kind == "regular":
+			lock.lock_path.write_text("replacement", encoding="utf-8")
+		elif replacement_kind == "symlink":
+			referent = sites_path / "replacement.lock"
+			referent.write_text("replacement", encoding="utf-8")
+			lock.lock_path.symlink_to(referent)
+
+		with pytest.raises(UnsafeFileTargetError, match="stable regular file"):
+			lock.revalidate()
+	finally:
+		lock.release()
+
+	assert not lock.locked
+
+
+def test_bench_file_lock_revalidate_rejects_lock_directory_replacement(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_path = test_root / "bench"
+	sites_path = bench_path / "sites"
+	retired_sites_path = bench_path / "sites-retired"
+	bench_path.mkdir()
+	sites_path.mkdir()
+	lock = BenchFileLock(bench_path, ".state.lock", timeout=0.1)
+	lock.acquire()
+	try:
+		sites_path.rename(retired_sites_path)
+		sites_path.mkdir()
+
+		with pytest.raises(UnsafeFileTargetError, match="directory identity changed"):
+			lock.revalidate()
+	finally:
+		lock.release()
+
+	assert not lock.locked
+
+
+@pytest.mark.parametrize(
+	("location", "error_type"),
+	[(None, TypeError), (True, TypeError), ("cache", ValueError)],
+)
+def test_bench_file_lock_rejects_invalid_location_before_path_work(
+	tmp_path, location, error_type
+):
+	test_root = tmp_path.resolve(strict=True)
+	missing_bench = test_root / "missing-bench"
+	_assert_contained(test_root, missing_bench)
+
+	with pytest.raises(error_type):
+		BenchFileLock(
+			missing_bench,
+			".state.lock",
+			timeout=0.1,
+			location=location,
+		)
+
+	assert not missing_bench.exists()
 
 
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])

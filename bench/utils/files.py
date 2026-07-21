@@ -1,4 +1,4 @@
-"""Durable single-file publication and per-Bench file locking."""
+"""Atomic single-file publication and per-Bench file locking."""
 
 import errno
 import math
@@ -15,7 +15,7 @@ elif os.name == "nt":
 
 
 class UnsafeFileTargetError(ValueError):
-	"""Raised when a publication target is not a stable regular file."""
+	"""Raised when a publication or lock target loses stable identity."""
 
 
 class BenchFileLockTimeout(TimeoutError):
@@ -41,11 +41,11 @@ def _regular_file_snapshot(path: Path) -> tuple[int, int, int] | None:
 	return metadata.st_dev, metadata.st_ino, metadata.st_mode
 
 
-def _fsync_directory(directory: Path) -> None:
+def fsync_directory(directory: str | os.PathLike[str]) -> None:
+	"""Flush directory metadata when the platform supports directory fsync."""
+	directory = Path(directory)
 	flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 	unsupported_errors = {
-		errno.EACCES,
-		errno.EBADF,
 		errno.EINVAL,
 		getattr(errno, "ENOTSUP", errno.EINVAL),
 	}
@@ -72,11 +72,12 @@ def atomic_write_text(
 	*,
 	mode: int | None = None,
 ) -> None:
-	"""Durably replace a regular text file from a same-directory temporary.
+	"""Atomically replace a regular text file from a same-directory temporary.
 
 	Existing targets retain their mode.  A missing target requires an explicit
 	mode so callers cannot accidentally publish a ``mkstemp``-private file where
-	the historic contract expected a shared manifest.
+	the historic contract expected a shared manifest.  File data is flushed before
+	replacement, and the containing directory is fsynced where supported.
 	"""
 	if not isinstance(content, str):
 		raise TypeError("content must be pre-serialized text")
@@ -121,7 +122,7 @@ def atomic_write_text(
 			raise UnsafeFileTargetError(f"target changed before replacement: {target}")
 		os.replace(temporary_path, target)
 		temporary_path = None
-		_fsync_directory(parent)
+		fsync_directory(parent)
 	finally:
 		if file_descriptor is not None:
 			os.close(file_descriptor)
@@ -130,7 +131,7 @@ def atomic_write_text(
 
 
 class BenchFileLock:
-	"""A bounded, advisory lock on a persistent inode under ``sites``."""
+	"""A bounded advisory lock on a persistent inode within a Bench."""
 
 	_POLL_INTERVAL = 0.05
 
@@ -140,6 +141,7 @@ class BenchFileLock:
 		name: str,
 		*,
 		timeout: float = 10.0,
+		location: str = "sites",
 	):
 		if os.name not in {"posix", "nt"}:
 			raise NotImplementedError(f"file locking is unsupported on {os.name}")
@@ -161,25 +163,38 @@ class BenchFileLock:
 			raise ValueError("timeout must be finite")
 		if timeout < 0:
 			raise ValueError("timeout must not be negative")
+		if not isinstance(location, str):
+			raise TypeError("location must be a string")
+		if location not in {"sites", "root"}:
+			raise ValueError("location must be 'sites' or 'root'")
 
 		self.bench_path = Path(bench_path).resolve(strict=True)
 		if not self.bench_path.is_dir():
 			raise NotADirectoryError(self.bench_path)
 		sites_path = self.bench_path / "sites"
-		sites_metadata = sites_path.lstat()
-		if stat.S_ISLNK(sites_metadata.st_mode) or not stat.S_ISDIR(
-			sites_metadata.st_mode
-		):
-			raise UnsafeFileTargetError(
-				f"Bench sites path must be a real directory: {sites_path}"
-			)
-		self.sites_path = sites_path.resolve(strict=True)
-		if self.sites_path.parent != self.bench_path:
-			raise UnsafeFileTargetError(
-				f"Bench sites path escaped the Bench root: {sites_path}"
-			)
+		if location == "sites":
+			sites_metadata = sites_path.lstat()
+			if stat.S_ISLNK(sites_metadata.st_mode) or not stat.S_ISDIR(
+				sites_metadata.st_mode
+			):
+				raise UnsafeFileTargetError(
+					f"Bench sites path must be a real directory: {sites_path}"
+				)
+			self.sites_path = sites_path.resolve(strict=True)
+			if self.sites_path.parent != self.bench_path:
+				raise UnsafeFileTargetError(
+					f"Bench sites path escaped the Bench root: {sites_path}"
+				)
+			self.lock_directory = self.sites_path
+		else:
+			self.sites_path = sites_path
+			self.lock_directory = self.bench_path
 
-		self.lock_path = self.sites_path / name
+		self.location = location
+		self._lock_directory_identity = self._directory_identity(
+			self.lock_directory
+		)
+		self.lock_path = self.lock_directory / name
 		self.timeout = timeout
 		self._file_descriptor: int | None = None
 
@@ -187,7 +202,58 @@ class BenchFileLock:
 	def locked(self) -> bool:
 		return self._file_descriptor is not None
 
+	@staticmethod
+	def _directory_identity(directory: Path) -> tuple[int, int]:
+		try:
+			metadata = directory.lstat()
+		except (FileNotFoundError, NotADirectoryError) as error:
+			raise UnsafeFileTargetError(
+				f"lock directory must remain a stable real directory: {directory}"
+			) from error
+		if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+			raise UnsafeFileTargetError(
+				f"lock directory must remain a stable real directory: {directory}"
+			)
+		return metadata.st_dev, metadata.st_ino
+
+	def _validate_lock_directory(self) -> None:
+		if (
+			self._directory_identity(self.lock_directory)
+			!= self._lock_directory_identity
+		):
+			raise UnsafeFileTargetError(
+				f"lock directory identity changed: {self.lock_directory}"
+			)
+
+	def _validate_lock_file(self, file_descriptor: int) -> None:
+		self._validate_lock_directory()
+		try:
+			descriptor_metadata = os.fstat(file_descriptor)
+			path_metadata = self.lock_path.lstat()
+		except OSError as error:
+			raise UnsafeFileTargetError(
+				f"lock path must remain a stable regular file: {self.lock_path}"
+			) from error
+		if (
+			stat.S_ISLNK(path_metadata.st_mode)
+			or not stat.S_ISREG(path_metadata.st_mode)
+			or not stat.S_ISREG(descriptor_metadata.st_mode)
+			or (descriptor_metadata.st_dev, descriptor_metadata.st_ino)
+			!= (path_metadata.st_dev, path_metadata.st_ino)
+		):
+			raise UnsafeFileTargetError(
+				f"lock path must remain a stable regular file: {self.lock_path}"
+			)
+		self._validate_lock_directory()
+
+	def revalidate(self) -> None:
+		"""Fail closed unless the acquired directory, path, and inode still match."""
+		if self._file_descriptor is None:
+			raise RuntimeError("BenchFileLock is not acquired")
+		self._validate_lock_file(self._file_descriptor)
+
 	def _open_lock_file(self) -> int:
+		self._validate_lock_directory()
 		try:
 			path_metadata = self.lock_path.lstat()
 		except FileNotFoundError:
@@ -212,18 +278,7 @@ class BenchFileLock:
 				) from error
 			raise
 		try:
-			descriptor_metadata = os.fstat(file_descriptor)
-			path_metadata = self.lock_path.lstat()
-			if (
-				stat.S_ISLNK(path_metadata.st_mode)
-				or not stat.S_ISREG(path_metadata.st_mode)
-				or not stat.S_ISREG(descriptor_metadata.st_mode)
-				or (descriptor_metadata.st_dev, descriptor_metadata.st_ino)
-				!= (path_metadata.st_dev, path_metadata.st_ino)
-			):
-				raise UnsafeFileTargetError(
-					f"lock path must be a stable regular file: {self.lock_path}"
-				)
+			self._validate_lock_file(file_descriptor)
 		except BaseException:
 			os.close(file_descriptor)
 			raise
@@ -253,12 +308,14 @@ class BenchFileLock:
 		deadline = time.monotonic() + self.timeout
 		try:
 			while not self._try_acquire(file_descriptor):
+				self._validate_lock_file(file_descriptor)
 				remaining = deadline - time.monotonic()
 				if remaining <= 0:
 					raise BenchFileLockTimeout(
 						self.bench_path, self.lock_path, self.timeout
 					)
 				time.sleep(min(self._POLL_INTERVAL, remaining))
+			self._validate_lock_file(file_descriptor)
 		except BaseException:
 			os.close(file_descriptor)
 			raise
