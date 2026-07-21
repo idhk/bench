@@ -133,6 +133,39 @@ def test_app_adapter_rejects_token_from_another_repository_same_path(tmp_path):
 			app.update_app_state(token=token)
 
 
+@pytest.mark.parametrize("using_uv", [False, True])
+def test_uninstall_uses_leased_bench_python_and_cwd_after_chdir(
+	tmp_path, monkeypatch, using_uv
+):
+	target = _bench_root(tmp_path / "target")
+	decoy = _bench_root(tmp_path / "decoy")
+	monkeypatch.chdir(target)
+	bench = Bench.__wrapped__(".")
+	app = _app_bound_to(bench)
+	monkeypatch.chdir(decoy)
+	calls = []
+	monkeypatch.setattr(app_module, "use_uv", lambda: using_uv)
+	monkeypatch.setattr(
+		bench,
+		"run",
+		lambda command, **kwargs: calls.append((command, kwargs)),
+	)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (target / "env").resolve(strict=False).is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app.uninstall(token=token)
+
+	python = str(target / "env" / "bin" / "python")
+	expected = (
+		f"uv pip uninstall demo --python {python}"
+		if using_uv
+		else f"{python} -m pip uninstall -y demo"
+	)
+	assert calls == [(expected, {"cwd": str(target)})]
+	assert str(decoy / "env") not in calls[0][0]
+
+
 def test_relative_bound_bench_uses_original_root_after_chdir(tmp_path, monkeypatch):
 	workspace = tmp_path / "workspace"
 	workspace.mkdir()

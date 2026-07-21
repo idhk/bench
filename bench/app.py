@@ -588,13 +588,18 @@ class App(AppMeta):
 	@step(title="Uninstalling App {repo}", success="App {repo} Uninstalled")
 	def uninstall(self, *, token):
 		self.bench.apps.validate_mutation_token(token=token)
+		bench_root = _bench_root(self.bench)
+		bench_path = str(bench_root.path)
+		python = get_env_cmd("python", bench_path=bench_path)
 		if use_uv():
 			self.bench.run(
-				f"uv pip uninstall {self.app_name} --python {self.bench.python}"
+				f"uv pip uninstall {self.app_name} --python {python}",
+				cwd=bench_path,
 			)
 		else:
 			self.bench.run(
-				f"{self.bench.python} -m pip uninstall -y {self.app_name}"
+				f"{python} -m pip uninstall -y {self.app_name}",
+				cwd=bench_path,
 			)
 		self.bench.apps.validate_mutation_token(token=token)
 
