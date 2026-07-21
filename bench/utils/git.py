@@ -1,8 +1,9 @@
 """Structured Git URL identities."""
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 
 _SCP_LIKE_URL = re.compile(
@@ -19,6 +20,50 @@ def _validate_port(port: int | None) -> int | None:
 	if port is not None and not 1 <= port <= 65535:
 		raise GitUrlParseError("Git URL port is outside the accepted range")
 	return port
+
+
+def _validate_original(value: str) -> None:
+	if any(
+		character == "\\"
+		or character.isspace()
+		or unicodedata.category(character)[0] == "C"
+		for character in value
+	):
+		raise GitUrlParseError("Git URL contains unsafe characters")
+
+
+def _validate_uri_authority(parts: SplitResult, host: str) -> None:
+	authority = parts.netloc
+	if not authority or authority.count("@") > 1:
+		raise GitUrlParseError("Git URL authority is ambiguous")
+	if "@" in authority:
+		userinfo, host_port = authority.split("@", 1)
+		if not userinfo:
+			raise GitUrlParseError("Git URL authority is ambiguous")
+	else:
+		host_port = authority
+
+	if host_port.startswith("["):
+		closing_bracket = host_port.find("]")
+		if closing_bracket < 0:
+			raise GitUrlParseError("Git URL authority is invalid")
+		raw_host = host_port[1:closing_bracket]
+		port_suffix = host_port[closing_bracket + 1 :]
+		if port_suffix and (
+			not port_suffix.startswith(":") or not port_suffix[1:]
+		):
+			raise GitUrlParseError("Git URL authority is invalid")
+	else:
+		if host_port.count(":") > 1:
+			raise GitUrlParseError("IPv6 Git hosts must be bracketed")
+		raw_host, separator, raw_port = host_port.rpartition(":")
+		if not separator:
+			raw_host = host_port
+		elif not raw_host or not raw_port:
+			raise GitUrlParseError("Git URL authority is invalid")
+
+	if not raw_host or raw_host.casefold() != host.casefold():
+		raise GitUrlParseError("Git URL host is invalid")
 
 
 def _repository_identity(path: str, *, uri_path: bool) -> tuple[tuple[str, ...], str]:
@@ -77,6 +122,7 @@ def parse_git_url(value: str) -> GitUrl:
 	"""Parse an accepted remote while preserving its unmodified execution URL."""
 	if not isinstance(value, str):
 		raise TypeError("Git URL must be a string")
+	_validate_original(value)
 	if "?" in value or "#" in value:
 		raise GitUrlParseError("Git URL query strings and fragments are not accepted")
 	scp_match = _SCP_LIKE_URL.fullmatch(value)
@@ -110,6 +156,7 @@ def parse_git_url(value: str) -> GitUrl:
 		raise GitUrlParseError("Git URL authority is invalid") from None
 	if parts.scheme not in _URI_SCHEMES or not host:
 		raise GitUrlParseError("unsupported or incomplete Git URL")
+	_validate_uri_authority(parts, host)
 	namespace, repository = _repository_identity(parts.path, uri_path=True)
 	return GitUrl(
 		original=value,

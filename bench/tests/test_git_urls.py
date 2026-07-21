@@ -273,3 +273,24 @@ def test_ipv6_safe_display_restores_brackets_without_userinfo():
 	parsed = parse_git_url("ssh://git@[2001:db8::1]:2222/org/repo.git")
 
 	assert parsed.safe_display() == "ssh://[2001:db8::1]:2222/org/repo"
+
+
+@pytest.mark.parametrize(
+	"value",
+	[
+		"\nhttps://HOST_MARKER.example/org/repo.git",
+		"\thttps://HOST_MARKER.example/org/repo.git",
+		"https://HOST MARKER.example/org/repo.git",
+		"https://account:SECRET\\@HOST_MARKER.example/org/repo.git",
+		"https://account@trusted.example@HOST_MARKER.example/org/repo.git",
+		"https://HOST_MARKER.example\\evil.example/org/repo.git",
+	],
+)
+def test_git_url_rejects_unsafe_original_and_ambiguous_authority(value):
+	with pytest.raises(GitUrlParseError) as failure:
+		parse_git_url(value)
+
+	assert "HOST_MARKER" not in str(failure.value)
+	assert "SECRET" not in str(failure.value)
+	assert "\n" not in str(failure.value)
+	assert "\t" not in str(failure.value)
