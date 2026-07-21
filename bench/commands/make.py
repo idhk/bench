@@ -65,15 +65,45 @@ def init(
 	import os
 
 	from bench.utils import log
+	from bench.utils.paths import SafePath
 	from bench.utils.system import init
 
-	if not ignore_exist and os.path.exists(path):
+	root_existed_before = os.path.lexists(path)
+
+	if not ignore_exist and root_existed_before:
 		log(f"Bench instance already exists at {path}", level=2)
 		return
 
+	created_parent_directories = []
+	if not root_existed_before:
+		missing_parents = []
+		parent = os.path.dirname(os.path.abspath(path))
+		while not os.path.lexists(parent):
+			missing_parents.append(parent)
+			next_parent = os.path.dirname(parent)
+			if next_parent == parent:
+				raise FileNotFoundError(f"No existing parent for Bench path: {path}")
+			parent = next_parent
+
+		for missing_parent in reversed(missing_parents):
+			parent_target = SafePath.root_argument(missing_parent, must_exist=False)
+			parent_target.revalidate()
+			os.mkdir(parent_target.path)
+			created_parent_directories.append(
+				SafePath.root_argument(parent_target.path)
+			)
+
+	target = SafePath.root_argument(path, must_exist=root_existed_before)
+	if not root_existed_before:
+		# An exclusive mkdir makes the root identity attributable to this init.
+		# BenchSetup.dirs() retains its normal exist_ok behavior afterwards.
+		target.revalidate()
+		os.mkdir(target.path)
+		target = SafePath.root_argument(target.path)
+
 	try:
 		init(
-			path,
+			os.fspath(target.path),
 			apps_path=apps_path,  # can be used from --config flag? Maybe config file could have more info?
 			no_procfile=no_procfile,
 			no_backups=no_backups,
@@ -91,21 +121,90 @@ def init(
 		log(f"Bench {path} initialized", level=1)
 	except SystemExit:
 		raise
-	except Exception:
-		import shutil
+	except Exception as initialization_error:
 		import time
 
 		from bench.utils import get_traceback
+
+		def record_rollback_note(error, message):
+			if add_note := getattr(error, "add_note", None):
+				add_note(message)
+			else:  # Python 3.10 has no BaseException.add_note().
+				log(message, level=2)
 
 		# add a sleep here so that the traceback of other processes doesnt overlap with the prompts
 		time.sleep(1)
 		print(get_traceback())
 
-		log(f"There was a problem while creating {path}", level=2)
-		if click.confirm("Do you want to rollback these changes?", abort=True):
-			log(f'Rolling back Bench "{path}"')
-			if os.path.exists(path):
-				shutil.rmtree(path)
+		log(f"There was a problem while creating {target.path}", level=2)
+		confirmation_failed = False
+		try:
+			rollback_requested = click.confirm(
+				"Do you want to rollback the changes that can be safely attributed to this init?"
+			)
+		except Exception as confirmation_error:
+			record_rollback_note(
+				initialization_error,
+				f"Rollback confirmation failed; partial state was preserved: {confirmation_error}",
+			)
+			rollback_requested = False
+			confirmation_failed = True
+
+		if rollback_requested:
+			if root_existed_before:
+				try:
+					target.revalidate()
+				except Exception as rollback_error:
+					record_rollback_note(
+						initialization_error,
+						f"Rollback incomplete because the pre-existing target identity changed: {rollback_error}",
+					)
+				record_rollback_note(
+					initialization_error,
+					"Rollback incomplete: the pre-existing Bench root and unjournaled entries were preserved.",
+				)
+				log(
+					f'Rollback incomplete: preserving pre-existing Bench directory "{target.path}" '
+					"and all contents; no new entries can be safely attributed without a journal.",
+					level=2,
+				)
+			else:
+				try:
+					log(f'Removing newly created Bench directory "{target.path}"')
+					target.remove_tree()
+					for parent_target in reversed(created_parent_directories):
+						parent_target.revalidate()
+						os.rmdir(parent_target.path)
+					if created_parent_directories:
+						log(
+							f"Removed {len(created_parent_directories)} newly created parent directories"
+						)
+				except Exception as rollback_error:
+					record_rollback_note(
+						initialization_error,
+						f"Rollback incomplete; partial state was preserved: {rollback_error}",
+					)
+					log(
+						f'Rollback incomplete: preserving remaining partial state near "{target.path}".',
+						level=2,
+					)
+		else:
+			if confirmation_failed:
+				log(
+					f'Rollback was not confirmed: preserving partial state at "{target.path}".',
+					level=2,
+				)
+			else:
+				record_rollback_note(
+					initialization_error,
+					"Rollback was declined; partial initialization state was preserved.",
+				)
+				log(
+					f'Rollback declined: preserving partial state at "{target.path}".',
+					level=2,
+				)
+
+		raise
 
 
 @click.command("drop")
