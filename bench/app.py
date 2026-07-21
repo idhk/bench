@@ -37,6 +37,7 @@ from bench.utils import (
 	get_bench_cache_path,
 	is_bench_directory,
 	is_valid_frappe_branch,
+	get_git_version,
 	log,
 	run_frappe_cmd,
 	get_file_md5,
@@ -86,6 +87,19 @@ def _bench_root(bench_instance) -> SafePath:
 
 def _bench_apps_root(bench_instance) -> SafePath:
 	return _require_directory(SafePath.child_component(_bench_root(bench_instance), "apps"))
+
+
+def _bench_uses_shallow_clone(bench_instance) -> bool:
+	from bench.config.common_site_config import get_config
+
+	root = _bench_root(bench_instance)
+	root.revalidate()
+	config = get_config(root.path)
+	if config and (
+		config.get("release_bench") or not config.get("shallow_clone")
+	):
+		return False
+	return get_git_version() > 1.9
 
 
 def _bound_bench_root(bench_instance, supplied_path=None) -> SafePath:
@@ -463,7 +477,7 @@ class App(AppMeta):
 			argv = ["git", "clone"]
 			if self.tag:
 				argv.extend(["--branch", self.tag])
-			if self.bench.shallow_clone:
+			if _bench_uses_shallow_clone(self.bench):
 				argv.extend(["--depth", "1"])
 			argv.extend(["--origin", "upstream", "--", self.url])
 		else:

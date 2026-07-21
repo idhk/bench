@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import subprocess
@@ -183,6 +184,76 @@ def test_local_clone_executes_with_construction_time_absolute_source(
 	]
 	assert calls[0][1]["cwd"] == root / "apps"
 	assert (root / "apps" / source.name / ".git").is_dir()
+
+
+@pytest.mark.parametrize(
+	("target_config", "decoy_config", "expected_shallow"),
+	[
+		(
+			{"release_bench": False, "shallow_clone": True},
+			{"release_bench": True, "shallow_clone": False},
+			True,
+		),
+		(
+			{"release_bench": True, "shallow_clone": False},
+			{"release_bench": False, "shallow_clone": True},
+			False,
+		),
+	],
+)
+def test_clone_shallow_policy_comes_from_leased_bench_after_chdir(
+	tmp_path, monkeypatch, target_config, decoy_config, expected_shallow
+):
+	target = _make_bench(tmp_path / "target")
+	decoy = _make_bench(tmp_path / "decoy")
+	(target / "sites" / "common_site_config.json").write_text(
+		json.dumps(target_config), encoding="utf-8"
+	)
+	(decoy / "sites" / "common_site_config.json").write_text(
+		json.dumps(decoy_config), encoding="utf-8"
+	)
+	monkeypatch.chdir(target)
+	bench = Bench.__wrapped__(".")
+	app = App.__wrapped__(
+		"https://git.example.com/org/demo.git",
+		bench=bench,
+	)
+	calls = []
+	monkeypatch.setattr(
+		app_module,
+		"run_checked",
+		lambda argv, **kwargs: calls.append((argv, kwargs))
+		or SimpleNamespace(stdout="", stderr=""),
+	)
+	monkeypatch.chdir(decoy)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert target.resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app.get(token=token)
+
+	expected = ["git", "clone"]
+	if expected_shallow:
+		expected.extend(["--depth", "1"])
+	expected.extend(
+		[
+			"--origin",
+			"upstream",
+			"--",
+			"https://git.example.com/org/demo.git",
+		]
+	)
+	assert calls == [
+		(
+			expected,
+			{
+				"cwd": target / "apps",
+				"env": app_module._git_env_without_tracing(),
+				"capture_output": True,
+				"display": True,
+			},
+		)
+	]
 
 
 @pytest.mark.parametrize("exit_code", [0, 19])
