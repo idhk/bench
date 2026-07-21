@@ -103,6 +103,31 @@ def test_install_app_borrowed_token_uses_exact_bench_instance(tmp_path, monkeypa
 	]
 
 
+def test_install_app_revalidates_lease_after_reload(tmp_path, monkeypatch):
+	root = _bench_root(tmp_path)
+	bench = Bench.__wrapped__(str(root))
+	monkeypatch.setattr(app_module, "use_uv", lambda: False)
+	monkeypatch.setattr(app_module.logger, "log", lambda *_args, **_kwargs: None)
+	monkeypatch.setattr(bench, "run", lambda *_args, **_kwargs: None)
+	monkeypatch.setattr(bench.apps, "sync", lambda **_kwargs: None)
+
+	def replace_sites(*_args, **_kwargs):
+		(root / "sites").rename(root / "replaced-sites")
+		(root / "sites").mkdir()
+
+	monkeypatch.setattr(bench, "reload", replace_sites)
+
+	with bench.apps.mutation() as token:
+		with pytest.raises(AppsStateTokenError, match="filesystem identity changed"):
+			app_module.install_app(
+				"demo",
+				bench_path=str(root),
+				bench=bench,
+				token=token,
+				skip_assets=True,
+			)
+
+
 def test_install_app_rejects_borrowed_token_without_exact_bench(tmp_path):
 	root = _bench_root(tmp_path)
 	owner = Bench.__wrapped__(str(root))

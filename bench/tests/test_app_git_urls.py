@@ -113,6 +113,8 @@ def test_app_meta_preserves_authenticated_execution_url_without_repr_leak(
 	[
 		"https://git.example.com/org/repo.git#secret-fragment",
 		" https://git.example.com/org/repo.git",
+		"\x01HTTPS://git.example.com/org/repo.git",
+		"git+ssh://git.example.com/org/repo.git",
 		"ssh://git@example.com:not-a-port/org/repo.git",
 	],
 )

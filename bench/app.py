@@ -3,13 +3,13 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
 import uuid
 import tarfile
 import typing
+import unicodedata
 from collections import OrderedDict
 from datetime import date
 from functools import lru_cache
@@ -102,6 +102,19 @@ def _next_archive_path(anchor: SafePath, basename: str) -> SafePath:
 	raise FileExistsError(f"No available archive path for {basename}")
 
 
+def _looks_like_remote_url(value: str) -> bool:
+	prefix_length = 0
+	for character in value:
+		if not character.isspace() and unicodedata.category(character)[0] != "C":
+			break
+		prefix_length += 1
+	candidate = value[prefix_length:]
+	scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", candidate)
+	if scheme:
+		return candidate[: candidate.index(":")].casefold() != "file"
+	return bool(re.match(r"^[^/@\s]+@[^/:\s]+:", candidate))
+
+
 class AppMeta:
 	def __init__(self, name: str, branch: str | None = None, to_clone: bool = True):
 		"""
@@ -124,10 +137,7 @@ class AppMeta:
 		try:
 			self.git_url = parse_git_url(name)
 		except GitUrlParseError as error:
-			candidate = name.lstrip()
-			if candidate.startswith(("git://", "http://", "https://", "ssh://")) or re.match(
-				r"^[^/@\s]+@[^/:\s]+:", candidate
-			):
+			if _looks_like_remote_url(name):
 				self._git_url_error = error
 		self.name = self.git_url.original if self.git_url else name.rstrip("/")
 		self.remote_server = "github.com"
@@ -551,9 +561,19 @@ class App(AppMeta):
 		if not self.cache_key:
 			return False
 
-		app_path = self.get_app_path()
-		if not app_path.is_dir():
+		app_guard = _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=False,
+			allow_leaf_symlink=True,
+		)
+		if (
+			not app_guard.exists
+			or app_guard.leaf_is_symlink
+			or not stat.S_ISDIR(app_guard.identity.mode)
+		):
 			return False
+		app_path = app_guard.path
 
 		cwd = os.getcwd()
 		cache_path = self.get_app_cache_temp_path(compress_artifacts)
@@ -565,6 +585,7 @@ class App(AppMeta):
 		click.secho(message)
 
 		self.prune_app_directory()
+		app_guard.revalidate()
 
 		success = False
 		os.chdir(app_path.parent)
@@ -590,9 +611,21 @@ class App(AppMeta):
 		return success
 
 	def prune_app_directory(self):
-		app_path = self.get_app_path()
+		app_guard = _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=False,
+			allow_leaf_symlink=True,
+		)
+		if (
+			not app_guard.exists
+			or app_guard.leaf_is_symlink
+			or not stat.S_ISDIR(app_guard.identity.mode)
+		):
+			return
 		if can_frappe_use_cached(self):
-			remove_unused_node_modules(app_path)
+			app_guard.revalidate()
+			remove_unused_node_modules(app_guard.path)
 
 
 def coerce_url_to_name_if_possible(git_url: str, cache_key: str) -> str:
@@ -732,30 +765,41 @@ def remove_unused_node_modules(app_path: Path) -> None:
 	utilized during runtime.
 	"""
 
-	for p in app_path.iterdir():
-		if not p.is_dir():
+	app_root = _require_directory(SafePath.root_argument(app_path))
+	for entry in app_root.path.iterdir():
+		project = SafePath.child_component(app_root, entry.name)
+		if project.identity is None or not stat.S_ISDIR(project.identity.mode):
 			continue
 
-		package_json = p / "package.json"
-		if not package_json.is_file():
+		package_json = SafePath.child_component(
+			project, "package.json", must_exist=False
+		)
+		if package_json.identity is None or not stat.S_ISREG(
+			package_json.identity.mode
+		):
 			continue
 
-		node_modules = p / "node_modules"
-		if not node_modules.is_dir():
+		node_modules = SafePath.child_component(
+			project, "node_modules", must_exist=False
+		)
+		if node_modules.identity is None or not stat.S_ISDIR(
+			node_modules.identity.mode
+		):
 			continue
 
 		can_delete = False
-		with package_json.open("r", encoding="utf-8") as f:
-			package_json = json.loads(f.read())
-			build_script = package_json.get("scripts", {}).get("build", "")
+		package_json.revalidate()
+		with package_json.path.open("r", encoding="utf-8") as f:
+			package_metadata = json.loads(f.read())
+			build_script = package_metadata.get("scripts", {}).get("build", "")
 			can_delete = "vite build" in build_script
 
 		if can_delete:
 			click.secho(
-				f"Bench app-cache: removing {node_modules.as_posix()}",
+				f"Bench app-cache: removing {node_modules.path.as_posix()}",
 				fg="yellow",
 			)
-			shutil.rmtree(node_modules)
+			node_modules.remove_tree()
 
 
 def make_resolution_plan(app: App, bench: "Bench"):
@@ -778,7 +822,6 @@ def make_resolution_plan(app: App, bench: "Bench"):
 		direct_dependencies = []
 		for dependency in current_app._get_dependencies():
 			dep_app = App(dependency, bench=bench)
-			is_valid_frappe_branch(dep_app.url, dep_app.branch)
 			if dep_app.required_by is None:
 				dep_app.required_by = current_app.name
 			if dep_app.app_name not in direct_dependencies:
@@ -789,6 +832,7 @@ def make_resolution_plan(app: App, bench: "Bench"):
 					fg="yellow",
 				)
 				continue
+			is_valid_frappe_branch(dep_app.url, dep_app.branch)
 			visit(dep_app)
 
 		visiting.pop()
@@ -1226,6 +1270,8 @@ def install_app(
 		# Avoiding exceptions here as production might not be set-up
 		# OR we might just be generating docker images.
 		bench.reload(_raise=False)
+
+	bench.apps.validate_mutation_token(token=token)
 
 
 def pull_apps(apps=None, bench_path=".", reset=False):

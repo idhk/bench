@@ -9,7 +9,7 @@ import bench.app as app_module
 from bench.app import App
 from bench.bench import Bench
 from bench.utils.app import check_existing_dir, get_app_name
-from bench.utils.paths import UnsafePathError
+from bench.utils.paths import SymlinkPathError, UnsafePathError
 from bench.utils.state import AppsStateReadError
 
 
@@ -167,6 +167,45 @@ def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch
 	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
 	assert (root / "apps" / "demo" / "from-cache").read_text(encoding="utf-8") == "cache"
 	assert not (root / "apps" / "demo").is_symlink()
+
+
+def test_set_cache_rejects_leaf_symlink_without_following_target(tmp_path):
+	root = _make_bench(tmp_path / "bench")
+	referent = tmp_path / "external app"
+	(referent / "frontend" / "node_modules").mkdir(parents=True)
+	(referent / "frontend" / "node_modules" / "sentinel").write_text(
+		"preserve", encoding="utf-8"
+	)
+	(root / "apps" / "demo").symlink_to(referent, target_is_directory=True)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+
+	assert app.set_cache() is False
+	assert (
+		(referent / "frontend" / "node_modules" / "sentinel").read_text(
+			encoding="utf-8"
+		)
+		== "preserve"
+	)
+
+
+def test_remove_unused_node_modules_rejects_symlink_leaf(tmp_path):
+	app_root = tmp_path / "app"
+	project = app_root / "frontend"
+	project.mkdir(parents=True)
+	(project / "package.json").write_text(
+		'{"scripts": {"build": "vite build"}}', encoding="utf-8"
+	)
+	referent = tmp_path / "external node modules"
+	referent.mkdir()
+	(referent / "sentinel").write_text("preserve", encoding="utf-8")
+	(project / "node_modules").symlink_to(referent, target_is_directory=True)
+
+	with pytest.raises(SymlinkPathError, match="symlink leaf"):
+		app_module.remove_unused_node_modules(app_root)
+
+	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
 
 
 def test_install_resolved_deps_delegates_confirmed_removal_to_bound_app(

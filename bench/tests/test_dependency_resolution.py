@@ -37,6 +37,7 @@ class _GraphApp:
 def _resolve_graph(monkeypatch, graph, root="A"):
 	calls = {}
 	created = {}
+	validated = []
 
 	def app_factory(name, bench=None):
 		if name not in created:
@@ -45,14 +46,21 @@ def _resolve_graph(monkeypatch, graph, root="A"):
 
 	monkeypatch.setattr(app_module, "App", app_factory)
 	monkeypatch.setattr(
-		app_module, "is_valid_frappe_branch", lambda _url, _branch: None
+		app_module,
+		"is_valid_frappe_branch",
+		lambda url, branch: validated.append((url, branch)),
 	)
 	root_app = app_factory(root)
-	return app_module.make_resolution_plan(root_app, object()), created, calls
+	return (
+		app_module.make_resolution_plan(root_app, object()),
+		created,
+		calls,
+		validated,
+	)
 
 
 def test_resolution_plan_is_dependency_first(monkeypatch):
-	resolution, apps, calls = _resolve_graph(
+	resolution, apps, calls, _validated = _resolve_graph(
 		monkeypatch,
 		{"A": ["B"], "B": ["C"], "C": []},
 	)
@@ -65,13 +73,14 @@ def test_resolution_plan_is_dependency_first(monkeypatch):
 
 
 def test_resolution_plan_traverses_shared_dependency_once(monkeypatch):
-	resolution, _apps, calls = _resolve_graph(
+	resolution, _apps, calls, validated = _resolve_graph(
 		monkeypatch,
 		{"A": ["B", "C"], "B": ["D"], "C": ["D"], "D": []},
 	)
 
 	assert list(resolution) == ["D", "B", "C", "A"]
 	assert calls == {"A": 1, "B": 1, "D": 1, "C": 1}
+	assert validated.count(("https://example.invalid/org/D.git", "main")) == 1
 
 
 def test_install_resolved_deps_consumes_dependency_first_order(tmp_path, monkeypatch):
