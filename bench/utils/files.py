@@ -106,7 +106,10 @@ def atomic_write_text(
 			prefix=f".{target.name}.", suffix=".tmp", dir=parent
 		)
 		temporary_path = Path(temporary_name)
-		os.fchmod(file_descriptor, target_mode)
+		if hasattr(os, "fchmod"):
+			os.fchmod(file_descriptor, target_mode)
+		else:
+			os.chmod(temporary_path, target_mode)
 		with os.fdopen(file_descriptor, "w", encoding="utf-8", newline="") as handle:
 			file_descriptor = None
 			handle.write(content)

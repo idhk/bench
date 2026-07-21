@@ -89,6 +89,28 @@ def test_atomic_write_text_preserves_existing_regular_file_mode(tmp_path):
 	assert stat.S_IMODE(target.stat().st_mode) == 0o604
 
 
+@pytest.mark.parametrize("existing_target", [False, True])
+def test_atomic_write_text_uses_path_chmod_when_fchmod_is_unavailable(
+	tmp_path, monkeypatch, existing_target
+):
+	test_root = tmp_path.resolve(strict=True)
+	target = test_root / "state.txt"
+	_assert_contained(test_root, target)
+	if existing_target:
+		target.write_text("old state", encoding="utf-8")
+		_assert_contained(test_root, target, strict=True)
+		target.chmod(0o604)
+	expected_mode = 0o604 if existing_target else 0o640
+	monkeypatch.delattr(files.os, "fchmod", raising=False)
+
+	atomic_write_text(target, "published state", mode=0o640)
+
+	_assert_contained(test_root, target, strict=True)
+	assert target.read_text(encoding="utf-8") == "published state"
+	assert stat.S_IMODE(target.stat().st_mode) == expected_mode
+	assert list(test_root.iterdir()) == [target]
+
+
 def test_atomic_write_text_requires_mode_for_new_file(tmp_path):
 	test_root = tmp_path.resolve(strict=True)
 	target = test_root / "state.txt"
@@ -149,6 +171,46 @@ def test_atomic_write_text_replace_failure_preserves_target_and_cleans_temp(
 
 	assert target.read_text(encoding="utf-8") == "published state"
 	assert list(test_root.iterdir()) == [target]
+
+
+def test_atomic_write_text_rejects_target_replaced_after_initial_snapshot(
+	tmp_path, monkeypatch
+):
+	test_root = tmp_path.resolve(strict=True)
+	target = test_root / "state.txt"
+	replacement = test_root / "replacement.txt"
+	sibling = test_root / "preserve.txt"
+	_assert_contained(test_root, target)
+	target.write_text("original state", encoding="utf-8")
+	_assert_contained(test_root, replacement)
+	replacement.write_text("replacement state", encoding="utf-8")
+	_assert_contained(test_root, sibling)
+	sibling.write_text("preserve me", encoding="utf-8")
+	real_fsync = os.fsync
+	real_replace = os.replace
+	target_replaced = False
+
+	def replace_target_after_temp_fsync(file_descriptor):
+		nonlocal target_replaced
+		result = real_fsync(file_descriptor)
+		if not target_replaced and stat.S_ISREG(os.fstat(file_descriptor).st_mode):
+			_assert_contained(test_root, replacement, strict=True)
+			_assert_contained(test_root, target, strict=True)
+			real_replace(replacement, target)
+			target_replaced = True
+		return result
+
+	monkeypatch.setattr(files.os, "fsync", replace_target_after_temp_fsync)
+	with pytest.raises(UnsafeFileTargetError, match="target changed"):
+		atomic_write_text(target, "unpublished state")
+
+	assert target_replaced
+	assert target.read_text(encoding="utf-8") == "replacement state"
+	assert sibling.read_text(encoding="utf-8") == "preserve me"
+	assert sorted(path.name for path in test_root.iterdir()) == [
+		"preserve.txt",
+		"state.txt",
+	]
 
 
 def test_atomic_write_text_uses_same_directory_replace_and_fsyncs(tmp_path, monkeypatch):
