@@ -35,6 +35,8 @@ _DISTRIBUTION_NAME = re.compile(
 def _validated_git_branch(branch: str, *, cwd: str) -> str:
 	if not isinstance(branch, str) or not branch:
 		raise ValueError("Git branch name is invalid")
+	if branch == "HEAD":
+		return branch
 	result = run_checked(
 		["git", "check-ref-format", "--branch", branch],
 		capture_output=True,

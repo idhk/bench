@@ -159,7 +159,13 @@ def test_get_upstream_version_rejects_untrusted_ref_before_fetch_or_show(
 	]
 
 
-def test_get_upstream_version_reads_validated_remote_ref_in_real_repository(tmp_path):
+@pytest.mark.parametrize(
+	("branch", "validate_branch"),
+	[("topic;literal", True), ("HEAD", False)],
+)
+def test_get_upstream_version_reads_safe_remote_ref_in_real_repository(
+	tmp_path, monkeypatch, branch, validate_branch
+):
 	source = tmp_path / "upstream source"
 	package = source / "demo-app"
 	package.mkdir(parents=True)
@@ -199,15 +205,60 @@ def test_get_upstream_version_reads_validated_remote_ref_in_real_repository(tmp_
 		check=True,
 		text=True,
 	)
+	real_run_checked = app_utils.run_checked
+	calls = []
+
+	def record_and_run(argv, **kwargs):
+		calls.append((argv, kwargs))
+		return real_run_checked(argv, **kwargs)
+
+	monkeypatch.setattr(app_utils, "run_checked", record_and_run)
 
 	assert (
 		app_utils.get_upstream_version(
 			"demo-app",
-			branch="topic;literal",
+			branch=branch,
 			bench_path=str(bench_root),
 		)
 		== "16.0.0"
 	)
+	expected_calls = []
+	if validate_branch:
+		expected_calls.append(
+			(
+				["git", "check-ref-format", "--branch", branch],
+				{"capture_output": True, "cwd": str(repo_dir)},
+			)
+		)
+	expected_calls.extend(
+		[
+			(
+				[
+					"git",
+					"fetch",
+					"--depth=1",
+					"--no-tags",
+					"--",
+					"upstream",
+					branch,
+				],
+				{"cwd": str(repo_dir)},
+			),
+			(
+				[
+					"git",
+					"show",
+					f"refs/remotes/upstream/{branch}:demo-app/__init__.py",
+				],
+				{
+					"capture_output": True,
+					"merge_stderr": True,
+					"cwd": str(repo_dir),
+				},
+			),
+		]
+	)
+	assert calls == expected_calls
 
 
 def test_bound_app_get_uses_complete_argv_and_never_bench_run(
