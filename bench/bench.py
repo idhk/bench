@@ -40,6 +40,7 @@ from bench.utils.state import (
 	AppsStateInvariantError,
 	AppsStateMutationToken,
 	AppsStateRepository,
+	AppsStateTokenError,
 )
 from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 from bench.app import is_git_repo
@@ -165,24 +166,36 @@ class Bench(Base, Validator):
 	def install(self, app, branch=None):
 		from bench.app import App
 
-		app = App(app, branch=branch)
-		self.apps.append(app)
-		self.apps.sync()
+		app = App(app, branch=branch, bench=self)
+		with self.apps.mutation() as token:
+			self.apps.add(app, token=token)
+			self.apps.sync(token=token)
 
 	def uninstall(self, app, no_backup=False, force=False):
 		if app == "frappe":
 			raise ValidationError("You cannot uninstall the app `frappe`")
 		from bench.app import App
 
-		if not force:
-			self.validate_app_uninstall(app)
-		try:
-			self.apps.remove(App(app, bench=self, to_clone=False), no_backup=no_backup)
-		except InvalidRemoteException:
+		with self.apps.mutation() as token:
+			self.apps.validate_mutation_token(token=token)
+			self.apps.initialize_apps(require_frappe=True)
+			self.apps.validate_mutation_token(token=token)
 			if not force:
-				raise
+				try:
+					self.validate_app_uninstall(app)
+				finally:
+					self.apps.validate_mutation_token(token=token)
+			try:
+				self.apps.remove(
+					App(app, bench=self, to_clone=False),
+					no_backup=no_backup,
+					token=token,
+				)
+			except InvalidRemoteException:
+				if not force:
+					raise
 
-		self.apps.sync()
+			self.apps.sync(token=token)
 		# self.build() - removed because it seems unnecessary
 		self.reload(_raise=False)
 
@@ -465,19 +478,59 @@ class BenchApps(MutableSequence):
 		# TODO: fetch and install app to bench
 		self.apps.insert(key, value)
 
-	def add(self, app: "App"):
-		app.get()
-		app.install()
-		super().append(app.app_name)
-		self.apps.sort()
+	def add(self, app: "App", *, token: AppsStateMutationToken):
+		self.validate_mutation_token(token=token)
+		if getattr(app, "bench", None) is not self.bench:
+			raise AppsStateTokenError(
+				"application belongs to a different Bench instance"
+			)
+		try:
+			app.get(token=token)
+		finally:
+			self.validate_mutation_token(token=token)
+		try:
+			app.install(token=token)
+		finally:
+			self.validate_mutation_token(token=token)
+		if app.app_name not in self.apps:
+			try:
+				self.apps.append(app.app_name)
+			finally:
+				self.validate_mutation_token(token=token)
+			try:
+				self.apps.sort()
+			finally:
+				self.validate_mutation_token(token=token)
 
-	def remove(self, app: "App", no_backup: bool = False):
-		app.uninstall()
-		app.remove(no_backup=no_backup)
-		super().remove(app.app_name)
+	def remove(
+		self,
+		app: "App",
+		no_backup: bool = False,
+		*,
+		token: AppsStateMutationToken,
+	):
+		self.validate_mutation_token(token=token)
+		if getattr(app, "bench", None) is not self.bench:
+			raise AppsStateTokenError(
+				"application belongs to a different Bench instance"
+			)
+		try:
+			app.uninstall(token=token)
+		finally:
+			self.validate_mutation_token(token=token)
+		try:
+			app.remove(no_backup=no_backup, token=token)
+		finally:
+			self.validate_mutation_token(token=token)
+		try:
+			self.apps.remove(app.app_name)
+		finally:
+			self.validate_mutation_token(token=token)
 
 	def append(self, app: "App"):
-		return self.add(app)
+		with self.mutation() as token:
+			self.add(app, token=token)
+			self.sync(token=token)
 
 	def __repr__(self):
 		return self.__str__()
