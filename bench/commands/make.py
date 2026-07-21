@@ -24,6 +24,10 @@ class _InitTargetLockTimeout(TimeoutError):
 	"""Raised when another init transaction owns the target lock too long."""
 
 
+class _UnsafeInitRollbackError(RuntimeError):
+	"""Raised when an init-owned directory is not safe to remove."""
+
+
 def _validate_windows_path_components(components):
 	for component in components:
 		if component.endswith((".", " ")):
@@ -297,6 +301,47 @@ class _InitTargetLock:
 		self.release()
 
 
+def _rmdir_owned_empty(safe_path):
+	"""Remove an init-owned directory only while it is empty and unchanged."""
+	safe_path.revalidate()
+	identity = safe_path.identity
+	if identity is None or not stat.S_ISDIR(identity.mode):
+		raise _UnsafeInitRollbackError(
+			f"rollback path is not an owned directory: {safe_path.path}"
+		)
+
+	metadata = safe_path.path.lstat()
+	if (
+		stat.S_ISLNK(metadata.st_mode)
+		or (os.name == "nt" and _is_windows_reparse_point(metadata))
+		or not stat.S_ISDIR(metadata.st_mode)
+		or not identity.matches(metadata)
+	):
+		raise _UnsafeInitRollbackError(
+			f"owned directory identity changed before rollback: {safe_path.path}"
+		)
+
+	with os.scandir(safe_path.path) as entries:
+		if next(entries, None) is not None:
+			raise _UnsafeInitRollbackError(
+				f"owned directory is not empty: {safe_path.path}"
+			)
+
+	# Recheck after observing emptiness so a replacement cannot inherit ownership.
+	metadata = safe_path.path.lstat()
+	if (
+		stat.S_ISLNK(metadata.st_mode)
+		or (os.name == "nt" and _is_windows_reparse_point(metadata))
+		or not stat.S_ISDIR(metadata.st_mode)
+		or not identity.matches(metadata)
+	):
+		raise _UnsafeInitRollbackError(
+			f"owned directory identity changed before removal: {safe_path.path}"
+		)
+
+	os.rmdir(safe_path.path)
+
+
 @click.command("init", help="Initialize a new bench instance in the specified path")
 @click.argument("path")
 @click.option(
@@ -516,9 +561,9 @@ def init(
 						try:
 							transaction_lock.revalidate()
 							log(
-								f'Removing newly created Bench directory "{created_root.path}"'
+								f'Checking newly created Bench directory "{created_root.path}" for safe rollback'
 							)
-							created_root.remove_tree()
+							_rmdir_owned_empty(created_root)
 							removed_entries += 1
 						except Exception as rollback_error:
 							can_remove_parents = False
@@ -531,9 +576,8 @@ def init(
 					if can_remove_parents:
 						for parent_target in reversed(created_parent_directories):
 							try:
-								parent_target.revalidate()
 								transaction_lock.revalidate()
-								os.rmdir(parent_target.path)
+								_rmdir_owned_empty(parent_target)
 								removed_entries += 1
 							except Exception as rollback_error:
 								rollback_incomplete = True

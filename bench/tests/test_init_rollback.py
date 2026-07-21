@@ -126,6 +126,10 @@ def _run_locked_init_process(
     results.put((role, result.exit_code, type(result.exception).__name__))
 
 
+def _write_external_sentinel(test_root, sentinel):
+    _write_text(Path(test_root), Path(sentinel), "external")
+
+
 def test_init_target_lock_uses_persistent_digest_inode(tmp_path):
     test_root = tmp_path.resolve(strict=True)
     target = test_root / "digest-target-name"
@@ -449,7 +453,7 @@ def test_init_rollback_preserves_preexisting_empty_root(tmp_path, monkeypatch):
     assert "preserving pre-existing Bench directory" in result.output
 
 
-def test_successful_rollback_still_reports_original_failure_nonzero(
+def test_nonempty_new_root_is_preserved_with_original_failure_nonzero(
     tmp_path, monkeypatch
 ):
     test_root = tmp_path.resolve(strict=True)
@@ -465,22 +469,22 @@ def test_successful_rollback_still_reports_original_failure_nonzero(
 
     assert result.exit_code != 0
     assert result.exception is failure
-    assert not target.exists()
-    assert "Removing newly created Bench directory" in result.output
+    assert target.is_dir()
+    assert partial.read_text(encoding="utf-8") == "partial"
+    assert "Rollback incomplete" in result.output
+    _assert_note_or_output(failure, result, "Rollback incomplete")
 
 
-def test_new_nested_root_rollback_removes_owned_parent_directories(
+def test_empty_new_nested_root_rollback_removes_owned_directories_with_rmdir(
     tmp_path, monkeypatch
 ):
     test_root = tmp_path.resolve(strict=True)
     first_parent = test_root / "new-parent"
     target = first_parent / "nested-parent" / "new-bench"
-    partial = target / "partial.txt"
     _assert_test_owned(test_root, target, strict=False)
 
     def failing_init(actual_target):
         assert actual_target.is_dir()
-        _write_text(test_root, partial, "partial")
 
     failure, result = _invoke_with_failure(monkeypatch, target, failing_init)
 
@@ -489,6 +493,66 @@ def test_new_nested_root_rollback_removes_owned_parent_directories(
     assert not target.exists()
     assert not first_parent.exists()
     assert "Removed 3 entries created by this init" in result.output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="external writer process test")
+def test_external_writer_sentinel_prevents_new_root_rollback(tmp_path, monkeypatch):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "external-writer-bench"
+    sentinel = target / "external-sentinel.txt"
+    context = get_context("fork")
+
+    def failing_init(_actual_target):
+        writer = context.Process(
+            target=_write_external_sentinel,
+            args=(test_root, sentinel),
+        )
+        writer.start()
+        writer.join(5)
+        assert writer.exitcode == 0
+
+    failure, result = _invoke_with_failure(monkeypatch, target, failing_init)
+
+    assert result.exit_code != 0
+    assert result.exception is failure
+    assert sentinel.read_text(encoding="utf-8") == "external"
+    assert "Rollback incomplete" in result.output
+
+
+def test_identity_swap_after_revalidate_preserves_replacement(tmp_path, monkeypatch):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "post-revalidate-replacement"
+    original_root = test_root / "post-revalidate-original"
+    failure = RuntimeError("controlled initialization failure")
+    original_revalidate = SafePath.revalidate
+    swapped = False
+
+    def revalidate_then_swap(safe_path):
+        nonlocal swapped
+        original_revalidate(safe_path)
+        if not swapped and safe_path.identity is not None and safe_path.path == target:
+            swapped = True
+            _rename(test_root, target, original_root)
+            _mkdir(test_root, target)
+
+    def failing_init(_actual_target, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(SafePath, "revalidate", revalidate_then_swap)
+    monkeypatch.setattr("bench.utils.system.init", failing_init)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input="y\n",
+    )
+
+    assert swapped
+    assert result.exit_code != 0
+    assert result.exception is failure
+    assert target.is_dir()
+    assert original_root.is_dir()
+    assert "Rollback incomplete" in result.output
 
 
 def test_nonzero_system_exit_rolls_back_new_root_and_preserves_exit_code(
@@ -506,7 +570,8 @@ def test_nonzero_system_exit_rolls_back_new_root_and_preserves_exit_code(
     assert result.exit_code == 167
     assert result.exception is failure
     assert failure.code == 167
-    assert not target.exists()
+    assert partial.read_text(encoding="utf-8") == "partial"
+    assert "Rollback incomplete" in result.output
 
 
 def test_nonzero_system_exit_preserves_preexisting_root(tmp_path, monkeypatch):
@@ -545,7 +610,8 @@ def test_success_system_exit_is_normalized_to_failure_after_partial_init(
     assert result.exit_code == 1
     assert result.exception is failure
     assert failure.code == 1
-    assert not target.exists()
+    assert partial.read_text(encoding="utf-8") == "partial"
+    assert "Rollback incomplete" in result.output
     _assert_note_or_output(failure, result, "normalized to exit code 1")
 
 
@@ -698,21 +764,18 @@ def test_rollback_failure_does_not_replace_initialization_failure(
 ):
     test_root = tmp_path.resolve(strict=True)
     target = test_root / "rollback-failure-bench"
-    partial = target / "partial.txt"
+    rollback_failure = OSError("controlled rollback failure")
+    original_rmdir = os.rmdir
 
-    def failing_init(actual_target):
-        if not actual_target.exists():
-            _mkdir(test_root, actual_target)
-        _write_text(test_root, partial, "partial")
+    def fail_target_rmdir(path, *args, **kwargs):
+        if Path(path) == target:
+            raise rollback_failure
+        return original_rmdir(path, *args, **kwargs)
 
-    def fail_rollback(_target):
-        raise OSError("controlled rollback failure")
-
-    monkeypatch.setattr(SafePath, "remove_tree", fail_rollback)
-    failure, result = _invoke_with_failure(monkeypatch, target, failing_init)
+    monkeypatch.setattr(os, "rmdir", fail_target_rmdir)
+    failure, result = _invoke_with_failure(monkeypatch, target, lambda _target: None)
 
     assert target.is_dir()
-    assert partial.read_text(encoding="utf-8") == "partial"
     assert result.exit_code != 0
     assert result.exception is failure
     assert "Rollback incomplete" in result.output
