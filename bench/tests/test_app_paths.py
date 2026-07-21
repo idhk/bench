@@ -1,3 +1,4 @@
+import io
 import os
 import tarfile
 from datetime import date
@@ -207,6 +208,194 @@ def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch
 	assert not (root / "apps" / "demo").is_symlink()
 
 
+@pytest.mark.parametrize(
+	"extra_arcname",
+	["extra", "demo/../extra"],
+	ids=["extra-top-level", "dotdot"],
+)
+def test_get_cached_rejects_extra_top_level_before_writing_apps(
+	tmp_path, monkeypatch, extra_arcname
+):
+	root = _make_bench(tmp_path / "bench")
+	existing = root / "apps" / "demo"
+	existing.mkdir()
+	(existing / "sentinel").write_text("original", encoding="utf-8")
+	payload_root = tmp_path / "payload"
+	(payload_root / "demo").mkdir(parents=True)
+	(payload_root / "demo" / "replacement").write_text(
+		"replacement", encoding="utf-8"
+	)
+	(payload_root / "extra").mkdir()
+	(payload_root / "extra" / "unexpected").write_text(
+		"unexpected", encoding="utf-8"
+	)
+	cache_path = tmp_path / "demo.tar"
+	with tarfile.open(cache_path, "w") as archive:
+		archive.add(payload_root / "demo", arcname="demo")
+		archive.add(payload_root / "extra", arcname=extra_arcname)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	_assert_tmp_target(tmp_path, existing)
+	_assert_tmp_target(tmp_path, root / "apps" / "extra")
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert (existing / "sentinel").read_text(encoding="utf-8") == "original"
+	assert not (existing / "replacement").exists()
+	assert not (root / "apps" / "extra").exists()
+
+
+def test_get_cached_rejects_archive_that_would_overwrite_sibling(
+	tmp_path, monkeypatch
+):
+	root = _make_bench(tmp_path / "bench")
+	existing = root / "apps" / "demo"
+	existing.mkdir()
+	(existing / "sentinel").write_text("original", encoding="utf-8")
+	sibling = root / "apps" / "sibling"
+	sibling.mkdir()
+	(sibling / "sentinel").write_text("preserve", encoding="utf-8")
+	payload_root = tmp_path / "payload"
+	(payload_root / "demo").mkdir(parents=True)
+	(payload_root / "demo" / "replacement").write_text(
+		"replacement", encoding="utf-8"
+	)
+	replacement = payload_root / "overwrite"
+	replacement.write_text("overwritten", encoding="utf-8")
+	cache_path = tmp_path / "demo.tar"
+	with tarfile.open(cache_path, "w") as archive:
+		archive.add(payload_root / "demo", arcname="demo")
+		archive.add(replacement, arcname="sibling/sentinel")
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	_assert_tmp_target(tmp_path, existing)
+	_assert_tmp_target(tmp_path, sibling)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert (existing / "sentinel").read_text(encoding="utf-8") == "original"
+	assert not (existing / "replacement").exists()
+	assert (sibling / "sentinel").read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.parametrize(
+	("link_type", "link_target"),
+	[
+		pytest.param(tarfile.SYMTYPE, "../sibling", id="symlink"),
+		pytest.param(tarfile.LNKTYPE, "sibling/sentinel", id="hardlink"),
+	],
+)
+def test_get_cached_rejects_links_outside_app_before_writing(
+	tmp_path, monkeypatch, link_type, link_target
+):
+	root = _make_bench(tmp_path / "bench")
+	existing = root / "apps" / "demo"
+	existing.mkdir()
+	(existing / "sentinel").write_text("original", encoding="utf-8")
+	sibling = root / "apps" / "sibling"
+	sibling.mkdir()
+	(sibling / "sentinel").write_text("sibling", encoding="utf-8")
+	external = root / "external"
+	external.mkdir()
+	(external / "sentinel").write_text("external", encoding="utf-8")
+	cache_path = tmp_path / "demo.tar"
+	with tarfile.open(cache_path, "w") as archive:
+		directory = tarfile.TarInfo("demo")
+		directory.type = tarfile.DIRTYPE
+		directory.mode = 0o755
+		archive.addfile(directory)
+		link = tarfile.TarInfo("demo/escape")
+		link.type = link_type
+		link.linkname = link_target
+		archive.addfile(link)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	_assert_tmp_target(tmp_path, existing)
+	_assert_tmp_target(tmp_path, sibling)
+	_assert_tmp_target(tmp_path, external)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert (existing / "sentinel").read_text(encoding="utf-8") == "original"
+	assert not (existing / "escape").exists()
+	assert (sibling / "sentinel").read_text(encoding="utf-8") == "sibling"
+	assert (external / "sentinel").read_text(encoding="utf-8") == "external"
+
+
+@pytest.mark.parametrize(
+	("link_type", "link_name", "link_target"),
+	[
+		pytest.param(
+			tarfile.SYMTYPE,
+			"demo/sub/link",
+			"../target",
+			id="symlink",
+		),
+		pytest.param(
+			tarfile.LNKTYPE,
+			"demo/hard",
+			"demo/target",
+			id="hardlink",
+		),
+	],
+)
+def test_get_cached_allows_links_that_remain_inside_app(
+	tmp_path, monkeypatch, link_type, link_name, link_target
+):
+	root = _make_bench(tmp_path / "bench")
+	cache_path = tmp_path / "demo.tar"
+	payload = b"payload"
+	with tarfile.open(cache_path, "w") as archive:
+		for directory_name in ("demo", "demo/sub"):
+			directory = tarfile.TarInfo(directory_name)
+			directory.type = tarfile.DIRTYPE
+			directory.mode = 0o755
+			archive.addfile(directory)
+		target = tarfile.TarInfo("demo/target")
+		target.size = len(payload)
+		target.mode = 0o644
+		archive.addfile(target, io.BytesIO(payload))
+		link = tarfile.TarInfo(link_name)
+		link.type = link_type
+		link.linkname = link_target
+		archive.addfile(link)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	_assert_tmp_target(tmp_path, root / "apps" / "demo")
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token)
+
+	assert (root / "apps" / link_name).read_bytes() == payload
+
+
 def test_get_cached_failed_extraction_removes_only_partial_app(
 	tmp_path, monkeypatch
 ):
@@ -239,6 +428,9 @@ def test_get_cached_failed_extraction_removes_only_partial_app(
 
 		def __exit__(self, *_args):
 			return False
+
+		def getmembers(self):
+			return [tarfile.TarInfo("demo")]
 
 		def extractall(self, path, **_kwargs):
 			partial = app_module.Path(path) / "demo"

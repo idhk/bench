@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -162,6 +163,54 @@ def _looks_like_remote_url(value: str) -> bool:
 	if scheme:
 		return candidate[: candidate.index(":")].casefold() != "file"
 	return bool(re.match(r"^[^/@\s]+@[^/:\s]+:", candidate))
+
+
+def _app_cache_member_parts(value: str) -> tuple[str, ...]:
+	if (
+		not isinstance(value, str)
+		or not value
+		or value.startswith("/")
+		or "\\" in value
+		or any(
+			character == "\0" or unicodedata.category(character)[0] == "C"
+			for character in value
+		)
+	):
+		raise ValueError("App cache archive has an invalid layout")
+	candidate = value[:-1] if value.endswith("/") else value
+	parts = tuple(candidate.split("/"))
+	if not candidate or any(part in ("", ".", "..") for part in parts):
+		raise ValueError("App cache archive has an invalid layout")
+	return parts
+
+
+def _validate_app_cache_members(members, app_name: str) -> None:
+	for member in members:
+		parts = _app_cache_member_parts(member.name)
+		if parts[0] != app_name:
+			raise ValueError("App cache archive has an invalid layout")
+		if not (member.issym() or member.islnk()):
+			continue
+		if (
+			not isinstance(member.linkname, str)
+			or not member.linkname
+			or posixpath.isabs(member.linkname)
+			or "\\" in member.linkname
+			or any(
+				character == "\0" or unicodedata.category(character)[0] == "C"
+				for character in member.linkname
+			)
+		):
+			raise ValueError("App cache archive has an invalid layout")
+		if member.issym():
+			target = posixpath.normpath(
+				posixpath.join(posixpath.dirname(member.name), member.linkname)
+			)
+		else:
+			target = posixpath.normpath(member.linkname)
+		target_parts = _app_cache_member_parts(target)
+		if target_parts[0] != app_name:
+			raise ValueError("App cache archive has an invalid layout")
 
 
 def _file_url_path(value: str) -> str | None:
@@ -716,29 +765,39 @@ class App(AppMeta):
 		if not (cache_path := validate_cache_and_get_path(self.app_name, self.cache_key)):
 			return False
 
-		app_guard = _app_path_guard(
-			self.bench,
-			self.app_name,
-			must_exist=False,
-			allow_leaf_symlink=True,
-		)
-		if app_guard.exists:
-			if app_guard.leaf_is_symlink:
-				app_guard.unlink_leaf()
-			else:
-				_require_directory(app_guard).remove_tree()
-
-		click.secho(
-			f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
-		)
-
 		mode = "r:gz" if cache_path.suffix.endswith(".tgz") else "r"
-		with tarfile.open(cache_path, mode) as tar:
-			extraction_filter = get_app_cache_extract_filter(count_threshold=150_000)
-			try:
+		apps_touched = False
+		try:
+			app_guard = _app_path_guard(
+				self.bench,
+				self.app_name,
+				must_exist=False,
+				allow_leaf_symlink=True,
+			)
+			with tarfile.open(cache_path, mode) as tar:
+				members = tar.getmembers()
+				_validate_app_cache_members(members, self.app_name)
+				self.bench.apps.validate_mutation_token(token=token)
+				if app_guard.exists:
+					if app_guard.leaf_is_symlink:
+						app_guard.unlink_leaf()
+					else:
+						_require_directory(app_guard).remove_tree()
+				apps_touched = True
+
+				click.secho(
+					f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
+				)
+				extraction_filter = get_app_cache_extract_filter(
+					count_threshold=150_000
+				)
 				apps_root = _bench_apps_root(self.bench)
 				apps_root.revalidate()
-				tar.extractall(apps_root.path, filter=extraction_filter)
+				tar.extractall(
+					apps_root.path,
+					members=members,
+					filter=extraction_filter,
+				)
 				extracted_app = _require_directory(
 					_app_path_guard(self.bench, self.app_name, must_exist=True)
 				)
@@ -747,13 +806,14 @@ class App(AppMeta):
 					f"Bench app-cache: extraction succeeded for {self.app_name}",
 					fg="green",
 				)
-			except Exception:
-				message = f"Bench app-cache: extraction failed for {self.app_name}"
-				click.secho(
-					message,
-					fg="yellow",
-				)
-				logger.warning(message)
+		except Exception:
+			message = f"Bench app-cache: extraction failed for {self.app_name}"
+			click.secho(
+				message,
+				fg="yellow",
+			)
+			logger.warning(message)
+			if apps_touched:
 				failed_app = _app_path_guard(
 					self.bench,
 					self.app_name,
@@ -765,7 +825,7 @@ class App(AppMeta):
 						failed_app.unlink_leaf()
 					else:
 						_require_directory(failed_app).remove_tree()
-				return False
+			return False
 
 		self.bench.apps.validate_mutation_token(token=token)
 		return True
