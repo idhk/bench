@@ -300,6 +300,38 @@ def test_install_app_revalidates_lease_after_reload(tmp_path, monkeypatch):
 			)
 
 
+def test_install_app_failure_uses_safe_exception_diagnostic(
+	tmp_path, monkeypatch, capsys
+):
+	secret = "install-error-secret-marker"
+	root = _bench_root(tmp_path)
+	(root / "apps" / "demo").mkdir()
+	bench = Bench.__wrapped__(str(root))
+	monkeypatch.setattr(app_module, "use_uv", lambda: False)
+	monkeypatch.setattr(app_module.logger, "info", lambda *_args, **_kwargs: None)
+	monkeypatch.setattr(
+		bench,
+		"run",
+		lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError(secret)),
+	)
+
+	with bench.apps.mutation() as token:
+		with pytest.raises(SystemExit) as error:
+			app_module.install_app(
+				"demo",
+				bench_path=str(root),
+				bench=bench,
+				token=token,
+				skip_assets=True,
+				restart_bench=False,
+			)
+
+	assert error.value.code == 167
+	captured = capsys.readouterr()
+	assert secret not in captured.out + captured.err
+	assert "RuntimeError" in captured.err
+
+
 def test_install_app_rejects_borrowed_token_without_exact_bench(tmp_path):
 	root = _bench_root(tmp_path)
 	owner = Bench.__wrapped__(str(root))

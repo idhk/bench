@@ -15,7 +15,7 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # imports - third party imports
 import click
@@ -24,7 +24,11 @@ import semantic_version as sv
 
 # imports - module imports
 import bench
-from bench.exceptions import CommandFailedError, DependencyCycleError
+from bench.exceptions import (
+	CommandFailedError,
+	DependencyCycleError,
+	DependencyResolutionError,
+)
 from bench.utils import (
 	UNSET_ARG,
 	fetch_details_from_tag,
@@ -146,6 +150,55 @@ def _looks_like_remote_url(value: str) -> bool:
 	return bool(re.match(r"^[^/@\s]+@[^/:\s]+:", candidate))
 
 
+def _file_url_path(value: str) -> str | None:
+	parts = urlparse(value)
+	if parts.scheme.casefold() != "file":
+		return None
+	if (
+		parts.params
+		or parts.query
+		or parts.fragment
+		or parts.username is not None
+		or parts.password is not None
+		or parts.hostname not in (None, "", "localhost")
+	):
+		raise GitUrlParseError("file URL is not an unambiguous local path")
+	path = unquote(parts.path)
+	if (
+		not path
+		or not os.path.isabs(path)
+		or any(
+			character == "\0" or unicodedata.category(character)[0] == "C"
+			for character in path
+		)
+	):
+		raise GitUrlParseError("file URL is not an unambiguous local path")
+	return os.path.abspath(path)
+
+
+def _file_remote_identity(
+	value: str, *, relative_to: str
+) -> tuple[str, str] | None:
+	path = _file_url_path(value)
+	if path is None:
+		if _looks_like_remote_url(value) or urlparse(value).scheme:
+			return None
+		if not value or any(
+			character == "\0" or unicodedata.category(character)[0] == "C"
+			for character in value
+		):
+			raise GitUrlParseError("local Git remote is not an unambiguous path")
+		path = (
+			os.path.abspath(value)
+			if os.path.isabs(value)
+			else os.path.abspath(os.path.join(relative_to, value))
+		)
+	repository = os.path.basename(os.path.normpath(path)).removesuffix(".git")
+	if not repository:
+		raise GitUrlParseError("file URL does not name a repository")
+	return os.path.basename(os.path.dirname(os.path.normpath(path))), repository
+
+
 def _safe_app_label(app) -> str:
 	if isinstance(app, str):
 		try:
@@ -165,6 +218,23 @@ def _git_env_without_tracing() -> dict[str, str]:
 		name for name in os.environ if name.startswith("GIT_TRACE2")
 	}
 	return {name: "0" for name in trace_names}
+
+
+def _dependency_identity(app) -> tuple:
+	ref = getattr(app, "tag", None) or getattr(app, "branch", None)
+	if (
+		(getattr(app, "on_disk", False) or getattr(app, "from_apps", False))
+		and getattr(app, "git_url", None) is None
+	):
+		return ("local", os.path.realpath(os.fspath(app.mount_path)), ref)
+	return (
+		"remote",
+		str(getattr(app, "remote_server", "")).casefold(),
+		getattr(app, "remote_port", None),
+		tuple(getattr(app, "namespace", ())),
+		getattr(app, "repo", None),
+		ref,
+	)
 
 
 class AppMeta:
@@ -210,7 +280,8 @@ class AppMeta:
 			if os.path.exists(get_repo_dir(self.name))
 			else True
 		)
-		self.mount_path = os.path.abspath(
+		file_path = _file_url_path(self.name)
+		self.mount_path = file_path or os.path.abspath(
 			os.path.join(urlparse(self.name).netloc, urlparse(self.name).path)
 		)
 		self.setup_details()
@@ -221,8 +292,23 @@ class AppMeta:
 			self.repo = self.app_name = self.name
 			return
 		# fetch meta from installed apps
-		if self.bench and os.path.exists(os.path.join(self.bench.name, "apps", self.name)):
-			self.mount_path = os.path.join(self.bench.name, "apps", self.name)
+		mounted_app = None
+		if self.bench:
+			try:
+				candidate = _app_path_guard(
+					self.bench,
+					self.name,
+					must_exist=False,
+					allow_leaf_symlink=True,
+				)
+			except (OSError, UnsafePathError):
+				pass
+			else:
+				if candidate.exists:
+					candidate.revalidate()
+					mounted_app = candidate.path
+		if mounted_app is not None:
+			self.mount_path = str(mounted_app)
 			self.from_apps = True
 			self._setup_details_from_mounted_disk()
 
@@ -252,7 +338,17 @@ class AppMeta:
 		# If app is a git repo
 		self.git_repo = git.Repo(self.mount_path)
 		try:
-			self.__setup_details_from_git(self.git_repo.remotes[0].url)
+			remote_url = self.git_repo.remotes[0].url
+			try:
+				self.__setup_details_from_git(remote_url)
+			except GitUrlParseError:
+				file_identity = _file_remote_identity(
+					remote_url, relative_to=self.mount_path
+				)
+				if file_identity is None:
+					raise
+				self.org, self.repo = file_identity
+				self.tag = self.branch
 			if not (self.branch or self.tag):
 				self.tag = self.branch = self.git_repo.active_branch.name
 		except IndexError:
@@ -613,7 +709,7 @@ class App(AppMeta):
 					message,
 					fg="yellow",
 				)
-				logger.exception(message)
+				logger.warning(message)
 				failed_app = _app_path_guard(
 					self.bench,
 					self.app_name,
@@ -677,7 +773,11 @@ class App(AppMeta):
 
 			success = True
 		except Exception as exc:
-			log(f"Bench app-cache: caching failed for {self.app_name} {exc}", level=3)
+			log(
+				f"Bench app-cache: caching failed for {self.app_name} "
+				f"{format_safe_exception(exc)}",
+				level=3,
+			)
 			success = False
 		finally:
 			os.chdir(cwd)
@@ -745,8 +845,9 @@ def can_frappe_use_cached(app: App) -> bool:
 		"""
 		return sv.Version("15.12.0") not in sv.SimpleSpec(min_frappe)
 	except ValueError:
+		version_label = redact_argv([str(min_frappe)])[0]
 		click.secho(
-			f"Bench app-cache: invalid value found for frappe version '{min_frappe}'",
+			f"Bench app-cache: invalid value found for frappe version '{version_label}'",
 			fg="yellow",
 		)
 		# Invalid expression
@@ -754,26 +855,36 @@ def can_frappe_use_cached(app: App) -> bool:
 
 
 def validate_dependency(app: App, dep: str, req_version: str, throw=False) -> None:
-	dep_path = Path(app.bench.name) / "apps" / dep
-	if not dep_path.is_dir():
-		click.secho(f"Required frappe-dependency '{dep}' not found.", fg="yellow")
+	dep_label = _safe_app_label(dep)
+	version_label = redact_argv([str(req_version)])[0]
+	dep_guard = SafePath.child_component(
+		_bench_apps_root(app.bench), dep, must_exist=False
+	)
+	if dep_guard.identity is None or not stat.S_ISDIR(dep_guard.identity.mode):
+		click.secho(
+			f"Required frappe-dependency '{dep_label}' not found.", fg="yellow"
+		)
 		if throw:
 			sys.exit(1)
 		return
+	dep_path = dep_guard.path
 
 	dep_version = get_dep_version(dep, dep_path)
 	if not dep_version:
 		return
 
 	if sv.Version(dep_version) not in sv.SimpleSpec(req_version):
+		installed_label = redact_argv([str(dep_version)])[0]
 		click.secho(
-			f"Installed frappe-dependency '{dep}' version '{dep_version}' "
-			f"does not satisfy required version '{req_version}'. "
+			f"Installed frappe-dependency '{dep_label}' version '{installed_label}' "
+			f"does not satisfy required version '{version_label}'. "
 			f"App '{_safe_app_label(app)}' might not work as expected.",
 			fg="yellow",
 		)
 		if throw:
-			click.secho(f"Please install '{dep}{req_version}' first and retry", fg="red")
+			click.secho(
+				f"Please install '{dep_label}{version_label}' first and retry", fg="red"
+			)
 			sys.exit(1)
 
 
@@ -882,9 +993,18 @@ def make_resolution_plan(app: App, bench: "Bench"):
 	resolution = OrderedDict()
 	resolved = set()
 	visiting = []
+	identities = {}
+
+	def register_identity(current_app):
+		app_name = current_app.app_name
+		identity = _dependency_identity(current_app)
+		if app_name in identities and identities[app_name] != identity:
+			raise DependencyResolutionError() from None
+		identities[app_name] = identity
 
 	def visit(current_app):
 		app_name = current_app.app_name
+		register_identity(current_app)
 		if app_name in visiting:
 			cycle_start = visiting.index(app_name)
 			raise DependencyCycleError((*visiting[cycle_start:], app_name))
@@ -895,6 +1015,7 @@ def make_resolution_plan(app: App, bench: "Bench"):
 		direct_dependencies = []
 		for dependency in current_app._get_dependencies():
 			dep_app = App(dependency, bench=bench)
+			register_identity(dep_app)
 			if dep_app.required_by is None:
 				dep_app.required_by = _safe_app_label(current_app)
 			if dep_app.app_name not in direct_dependencies:
@@ -1324,7 +1445,10 @@ def install_app(
 				env=env,
 			)
 		except Exception as e:
-			print(f"Error occured during app install: {e}", file=sys.stderr)
+			print(
+				f"Error occurred during app install: {format_safe_exception(e)}",
+				file=sys.stderr,
+			)
 			sys.exit(167)
 	else:
 		try:
@@ -1334,7 +1458,10 @@ def install_app(
 				env=env,
 			)
 		except Exception as e:
-			print(f"Error occured during app install: {e}", file=sys.stderr)
+			print(
+				f"Error occurred during app install: {format_safe_exception(e)}",
+				file=sys.stderr,
+			)
 			sys.exit(167)
 
 	if conf.get("developer_mode"):

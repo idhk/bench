@@ -1,9 +1,11 @@
 import base64
+import logging
 from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
 import requests
+from click.testing import CliRunner
 
 import bench.app as app_module
 import bench.utils.app as app_utils
@@ -14,6 +16,7 @@ from bench.exceptions import (
 	DependencyCycleError,
 	DependencyHTTPError,
 	DependencyParseError,
+	DependencyResolutionError,
 	DependencyTransportError,
 )
 
@@ -24,6 +27,13 @@ class _GraphApp:
 		self.app_name = name
 		self.url = f"https://example.invalid/org/{name}.git"
 		self.branch = "main"
+		self.tag = "main"
+		self.remote_server = "example.invalid"
+		self.remote_port = None
+		self.namespace = ("org",)
+		self.repo = name
+		self.on_disk = False
+		self.from_apps = False
 		self.required_by = None
 		self.local_resolution = []
 		self._graph = graph
@@ -81,6 +91,61 @@ def test_resolution_plan_traverses_shared_dependency_once(monkeypatch):
 	assert list(resolution) == ["D", "B", "C", "A"]
 	assert calls == {"A": 1, "B": 1, "D": 1, "C": 1}
 	assert validated.count(("https://example.invalid/org/D.git", "main")) == 1
+
+
+@pytest.mark.parametrize(
+	("first", "second"),
+	[
+		(
+			("git.example.com", ("org-one",), "main"),
+			("git.example.com", ("org-two",), "main"),
+		),
+		(
+			("git-one.example", ("org",), "main"),
+			("git-two.example", ("org",), "main"),
+		),
+		(
+			("git.example.com", ("org",), "main"),
+			("git.example.com", ("org",), "develop"),
+		),
+	],
+)
+def test_resolution_plan_rejects_same_name_with_different_identity(
+	monkeypatch, first, second
+):
+	secret = "identity-secret-marker"
+	root = _GraphApp("root", {"root": []}, {})
+	root._get_dependencies = lambda: ["first", "second"]
+
+	def dependency(source, raw_name):
+		host, namespace, ref = source
+		app = _GraphApp("shared", {"shared": []}, {})
+		app.name = raw_name
+		app.url = raw_name
+		app.remote_server = host
+		app.namespace = namespace
+		app.branch = app.tag = ref
+		app._get_dependencies = lambda: []
+		return app
+
+	apps = {
+		"first": dependency(
+			first,
+			f"https://oauth-user:{secret}@{first[0]}/{first[1][0]}/shared.git",
+		),
+		"second": dependency(
+			second,
+			f"https://oauth-user:{secret}@{second[0]}/{second[1][0]}/shared.git",
+		),
+	}
+	monkeypatch.setattr(app_module, "App", lambda name, bench=None: apps[name])
+	monkeypatch.setattr(app_module, "is_valid_frappe_branch", lambda *_args: None)
+
+	with pytest.raises(DependencyResolutionError) as error:
+		app_module.make_resolution_plan(root, object())
+
+	assert secret not in str(error.value)
+	assert secret not in repr(error.value)
 
 
 def test_get_app_resolution_display_uses_canonical_safe_labels(
@@ -308,6 +373,65 @@ def test_get_required_deps_classifies_other_http_failures(monkeypatch, status):
 	assert error.value.status_code == status
 	assert error.value.__cause__ is None
 	assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("status", [True, False, "500", None, 99, 600])
+def test_get_required_deps_rejects_invalid_status_values(monkeypatch, status):
+	app_utils.get_required_deps.cache_clear()
+	monkeypatch.setattr(requests, "get", lambda **_kwargs: _Response(status_code=status))
+
+	with pytest.raises(DependencyParseError) as error:
+		app_utils.get_required_deps("org", "demo", "secret-ref")
+
+	assert error.value.__cause__ is None
+	assert error.value.__context__ is None
+
+
+def test_http_failure_does_not_render_secret_ref_or_response_body(
+	monkeypatch, caplog
+):
+	app_utils.get_required_deps.cache_clear()
+	secret = "http-secret-marker"
+	response = _Response(status_code=404)
+	response.text = f"private response body {secret}"
+	monkeypatch.setattr(requests, "get", lambda **_kwargs: response)
+	caplog.set_level(logging.DEBUG)
+
+	with pytest.raises(DependencyHTTPError) as error:
+		app_utils.get_required_deps("org", "demo", f"private-ref-{secret}")
+
+	rendered = str(error.value) + repr(error.value) + caplog.text
+	assert secret not in rendered
+	assert error.value.__cause__ is None
+	assert error.value.__context__ is None
+
+
+def test_get_app_cli_returns_nonzero_without_rendering_dependency_secret(
+	monkeypatch, caplog
+):
+	from bench.commands.make import get_app as get_app_command
+
+	secret = "cli-dependency-secret-marker"
+
+	def fail_without_network(*_args, **kwargs):
+		assert kwargs["resolve_deps"] is True
+		raise DependencyHTTPError(404)
+
+	monkeypatch.setattr(app_module, "get_app", fail_without_network)
+	caplog.set_level(logging.DEBUG)
+	result = CliRunner().invoke(
+		get_app_command,
+		[
+			f"https://oauth-user:{secret}@git.example.com/org/demo.git",
+			"--resolve-deps",
+		],
+		prog_name="get-app",
+	)
+
+	assert result.exit_code != 0
+	assert isinstance(result.exception, DependencyHTTPError)
+	rendered = result.output + caplog.text + str(result.exception)
+	assert secret not in rendered
 
 
 @pytest.mark.parametrize(

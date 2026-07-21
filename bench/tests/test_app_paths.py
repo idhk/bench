@@ -197,6 +197,62 @@ def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch
 	assert not (root / "apps" / "demo").is_symlink()
 
 
+def test_get_cached_failed_extraction_removes_only_partial_app(
+	tmp_path, monkeypatch
+):
+	root = _make_bench(tmp_path / "bench")
+	sibling = root / "apps" / "sibling"
+	sibling.mkdir()
+	(sibling / "sentinel").write_text("sibling", encoding="utf-8")
+	external = tmp_path / "external"
+	external.mkdir()
+	(external / "sentinel").write_text("external", encoding="utf-8")
+	cache_root = tmp_path / "cache"
+	cache_root.mkdir()
+	cache_path = cache_root / "demo.tar"
+	cache_path.write_bytes(b"test archive placeholder")
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	monkeypatch.setattr(
+		app_module, "get_bench_cache_path", lambda *_args, **_kwargs: cache_root
+	)
+
+	class PartialArchive:
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *_args):
+			return False
+
+		def extractall(self, path, **_kwargs):
+			partial = app_module.Path(path) / "demo"
+			partial.mkdir()
+			(partial / "partial").write_text("partial", encoding="utf-8")
+			raise OSError("injected extraction failure")
+
+	monkeypatch.setattr(
+		app_module.tarfile,
+		"open",
+		lambda *_args, **_kwargs: PartialArchive(),
+	)
+	_assert_tmp_target(tmp_path, root / "apps" / "demo")
+	_assert_tmp_target(tmp_path, sibling)
+	_assert_tmp_target(tmp_path, external)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert not (root / "apps" / "demo").exists()
+	assert (sibling / "sentinel").read_text(encoding="utf-8") == "sibling"
+	assert (external / "sentinel").read_text(encoding="utf-8") == "external"
+
+
 def test_set_cache_rejects_leaf_symlink_without_following_target(
 	tmp_path, monkeypatch
 ):

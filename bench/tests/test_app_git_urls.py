@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -155,3 +156,77 @@ def test_mounted_repository_remote_uses_structured_parser(tmp_path, monkeypatch)
 	assert app.namespace == ("group", "sub")
 	assert app.org == "group/sub"
 	assert app.repo == "repo.name"
+
+
+@pytest.mark.parametrize("spelling", ["absolute", "relative", "file-url"])
+def test_local_repository_spellings_keep_mounted_semantics(
+	tmp_path, monkeypatch, spelling
+):
+	repository = tmp_path / "local repo.with-dots"
+	repository.mkdir()
+	subprocess.run(["git", "init"], cwd=repository, check=True, capture_output=True)
+	monkeypatch.chdir(tmp_path)
+	name = {
+		"absolute": str(repository),
+		"relative": repository.name,
+		"file-url": repository.as_uri(),
+	}[spelling]
+
+	app = App.__wrapped__(name, bench=None)
+
+	assert app.on_disk
+	assert app.mount_path == str(repository.resolve())
+	assert app.app_name == repository.name
+	assert app.url == name
+
+
+@pytest.mark.parametrize("remote_spelling", ["file-url", "absolute", "relative"])
+def test_mounted_repository_accepts_local_path_remote(
+	tmp_path, monkeypatch, remote_spelling
+):
+	repository = tmp_path / "mounted repo"
+	remote = tmp_path / "source repo.git"
+	for path in (repository, remote):
+		path.mkdir()
+		subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True)
+	remote_url = {
+		"file-url": remote.as_uri(),
+		"absolute": str(remote),
+		"relative": os.path.relpath(remote, repository),
+	}[remote_spelling]
+	subprocess.run(
+		["git", "remote", "add", "upstream", remote_url],
+		cwd=repository,
+		check=True,
+		capture_output=True,
+	)
+	monkeypatch.chdir(tmp_path)
+
+	app = App.__wrapped__(str(repository), bench=None)
+
+	assert app.on_disk
+	assert app.app_name == repository.name
+	assert app.repo == "source repo"
+	assert app.url == str(repository)
+
+
+def test_mounted_repository_rejects_malformed_network_remote(tmp_path, monkeypatch):
+	repository = tmp_path / "mounted repo"
+	repository.mkdir()
+	subprocess.run(["git", "init"], cwd=repository, check=True, capture_output=True)
+	subprocess.run(
+		[
+			"git",
+			"remote",
+			"add",
+			"upstream",
+			"ssh://git@example.com:not-a-port/org/repo.git",
+		],
+		cwd=repository,
+		check=True,
+		capture_output=True,
+	)
+	monkeypatch.chdir(tmp_path)
+
+	with pytest.raises(GitUrlParseError):
+		App.__wrapped__(str(repository), bench=None)
