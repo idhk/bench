@@ -13,13 +13,14 @@ import json
 import math
 import os
 import stat
+import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bench.utils.files import BenchFileLock, atomic_write_text
+from bench.utils.files import BenchFileLock, UnsafeFileTargetError, atomic_write_text
 from bench.utils.paths import SafePath, UnsafePathError
 
 
@@ -63,6 +64,7 @@ class AppsStateMutationToken:
 
 	bench_path: Path
 	owner_pid: int
+	owner_thread_id: int
 	lease_id: str = field(repr=False)
 
 
@@ -267,6 +269,7 @@ class AppsStateRepository:
 		self._active_token: AppsStateMutationToken | None = None
 		self._active_lock: BenchFileLock | None = None
 		self._active_root: SafePath | None = None
+		self._active_sites: SafePath | None = None
 
 	def _validated_layout(self) -> tuple[SafePath, SafePath]:
 		try:
@@ -286,20 +289,35 @@ class AppsStateRepository:
 			)
 		return root, sites
 
-	def _validate_token(self, token: AppsStateMutationToken) -> None:
+	def _validate_token_identity(self, token: AppsStateMutationToken) -> None:
 		if not isinstance(token, AppsStateMutationToken):
 			raise TypeError("token must be an AppsStateMutationToken")
 		if token.bench_path != self.bench_path:
 			raise AppsStateTokenError("mutation token belongs to a different Bench")
 		if token.owner_pid != os.getpid():
 			raise AppsStateTokenError("mutation token belongs to a different process")
+		if token.owner_thread_id != threading.get_ident():
+			raise AppsStateTokenError("mutation token belongs to a different thread")
 		if self._active_token is not token:
 			raise AppsStateTokenError("mutation token has no active lease")
 		if self._active_lock is None or not self._active_lock.locked:
 			raise AppsStateTokenError("mutation token lease is no longer locked")
 		if self._active_root is None:
 			raise AppsStateTokenError("mutation token has no active root")
-		self._active_root.revalidate()
+		if self._active_sites is None:
+			raise AppsStateTokenError("mutation token has no active sites directory")
+
+	def _validate_token(self, token: AppsStateMutationToken) -> None:
+		self._validate_token_identity(token)
+		try:
+			self._active_lock.revalidate()
+			self._active_root.revalidate()
+			self._active_sites.revalidate()
+			self._active_lock.revalidate()
+		except (OSError, UnsafePathError, UnsafeFileTargetError) as error:
+			raise AppsStateTokenError(
+				"mutation lease filesystem identity changed"
+			) from error
 
 	def validate_token(self, *, token: AppsStateMutationToken) -> None:
 		"""Validate an adapter's keyword-only lease token without reacquiring."""
@@ -311,25 +329,30 @@ class AppsStateRepository:
 			raise AppsStateTokenError(
 				"nested mutation requires the active token instead of a new lease"
 			)
-		root, _sites = self._validated_layout()
+		root, sites = self._validated_layout()
 		lock = BenchFileLock(
 			root.path,
 			_LOCK_NAME,
 			timeout=self.lock_timeout,
+			location="root",
 		)
 		with lock:
 			token = AppsStateMutationToken(
 				bench_path=root.path,
 				owner_pid=os.getpid(),
+				owner_thread_id=threading.get_ident(),
 				lease_id=uuid.uuid4().hex,
 			)
 			self._active_token = token
 			self._active_lock = lock
 			self._active_root = root
+			self._active_sites = sites
 			try:
+				self._validate_token(token)
 				self._recover_pending_locked(token)
 				yield token
 			finally:
+				self._active_sites = None
 				self._active_root = None
 				self._active_lock = None
 				self._active_token = None
@@ -341,7 +364,11 @@ class AppsStateRepository:
 			self._validate_token(token)
 		elif self.states_path.exists():
 			self._validated_layout()
-		payload = _read_regular_text(self.states_path, missing_ok=True)
+		try:
+			payload = _read_regular_text(self.states_path, missing_ok=True)
+		finally:
+			if token is not None:
+				self._validate_token(token)
 		if payload is _MISSING:
 			return None
 		if payload == "":
@@ -360,8 +387,14 @@ class AppsStateRepository:
 			)
 		return states
 
-	def _read_pending(self) -> _PendingGeneration | None:
-		payload = _read_regular_text(self.pending_path, missing_ok=True)
+	def _read_pending(
+		self, token: AppsStateMutationToken
+	) -> _PendingGeneration | None:
+		self._validate_token(token)
+		try:
+			payload = _read_regular_text(self.pending_path, missing_ok=True)
+		finally:
+			self._validate_token(token)
 		if payload is _MISSING:
 			return None
 		return _parse_pending(payload, self.pending_path)
@@ -373,15 +406,54 @@ class AppsStateRepository:
 			return self.states_path
 		raise AppsStateCorruptError(f"unknown pending target name: {name}")
 
-	def _target_matches(self, name: str, target: _TargetPayload) -> bool:
-		payload = _read_regular_text(self._target_path(name), missing_ok=True)
+	def _target_matches(
+		self,
+		name: str,
+		target: _TargetPayload,
+		token: AppsStateMutationToken,
+	) -> bool:
+		self._validate_token(token)
+		try:
+			payload = _read_regular_text(self._target_path(name), missing_ok=True)
+		finally:
+			self._validate_token(token)
 		return payload is not _MISSING and _sha256(payload) == target.sha256
 
-	def _targets_match(self, record: _PendingGeneration) -> bool:
+	def _targets_match(
+		self, record: _PendingGeneration, token: AppsStateMutationToken
+	) -> bool:
 		return all(
-			self._target_matches(name, target)
+			self._target_matches(name, target, token)
 			for name, target in record.targets.items()
 		)
+
+	def _atomic_write_locked(
+		self,
+		path: Path,
+		payload: str,
+		*,
+		mode: int,
+		token: AppsStateMutationToken,
+	) -> None:
+		self._validate_token(token)
+		try:
+			atomic_write_text(path, payload, mode=mode)
+		finally:
+			self._validate_token(token)
+
+	def _fsync_sites_locked(self, token: AppsStateMutationToken) -> None:
+		self._validate_token(token)
+		try:
+			_fsync_directory(self.sites_path)
+		finally:
+			self._validate_token(token)
+
+	def _unlink_pending_locked(self, token: AppsStateMutationToken) -> None:
+		self._validate_token(token)
+		try:
+			self.pending_path.unlink()
+		finally:
+			self._validate_token(token)
 
 	def _apply_pending_locked(
 		self, record: _PendingGeneration, token: AppsStateMutationToken
@@ -391,28 +463,29 @@ class AppsStateRepository:
 		# pending record remains the recovery authority for either interruption.
 		for name in ("apps.json", "apps.txt"):
 			target = record.targets[name]
-			if not self._target_matches(name, target):
-				atomic_write_text(
+			if not self._target_matches(name, target, token):
+				self._atomic_write_locked(
 					self._target_path(name),
 					target.payload,
 					mode=0o644,
+					token=token,
 				)
-		if not self._targets_match(record):
+		if not self._targets_match(record, token):
 			raise AppsStateCommitUnknownError(
 				"published application manifests failed checksum verification"
 			)
 
-		persisted = self._read_pending()
+		persisted = self._read_pending(token)
 		if persisted != record:
 			raise AppsStateCommitUnknownError(
 				"pending generation changed before commit cleanup"
 			)
-		self.pending_path.unlink()
-		_fsync_directory(self.sites_path)
+		self._unlink_pending_locked(token)
+		self._fsync_sites_locked(token)
 
 	def _recover_pending_locked(self, token: AppsStateMutationToken) -> None:
 		self._validate_token(token)
-		record = self._read_pending()
+		record = self._read_pending(token)
 		if record is not None:
 			self._apply_pending_locked(record, token)
 
@@ -451,15 +524,15 @@ class AppsStateRepository:
 		self, record: _PendingGeneration, token: AppsStateMutationToken
 	) -> bool:
 		try:
-			persisted = self._read_pending()
+			persisted = self._read_pending(token)
 			if persisted is not None:
 				if persisted != record:
 					raise AppsStateCorruptError(
 						"a different pending generation replaced the active commit"
 					)
 				self._apply_pending_locked(persisted, token)
-			if self._targets_match(record):
-				_fsync_directory(self.sites_path)
+			if self._targets_match(record, token):
+				self._fsync_sites_locked(token)
 				return True
 		except Exception as recovery_error:
 			raise AppsStateCommitUnknownError(
@@ -477,20 +550,23 @@ class AppsStateRepository:
 		self._validate_token(token)
 		record = self._build_generation(apps, states)
 		try:
-			if self._read_pending() is not None:
+			if self._read_pending(token) is not None:
 				self._recover_pending_locked(token)
-			atomic_write_text(
+			self._atomic_write_locked(
 				self.pending_path,
 				_serialize_pending(record),
 				mode=0o600,
+				token=token,
 			)
-			persisted = self._read_pending()
+			persisted = self._read_pending(token)
 			if persisted != record:
 				raise AppsStateCommitUnknownError(
 					"pending generation was not published as requested"
 				)
 			self._apply_pending_locked(persisted, token)
 		except Exception as error:
+			if isinstance(error, AppsStateTokenError):
+				raise
 			if self._settle_unknown_locked(record, token):
 				return
 			if isinstance(error, BenchStateError):

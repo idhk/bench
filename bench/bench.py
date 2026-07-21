@@ -211,7 +211,8 @@ class Bench(Base, Validator):
 class BenchApps(MutableSequence):
 	def __init__(self, bench: Bench):
 		self.bench = bench
-		self.repository = AppsStateRepository(self.bench._root_argument)
+		root_argument = getattr(self.bench, "_root_argument", self.bench.name)
+		self.repository = AppsStateRepository(root_argument)
 		self.states_path = os.fspath(self.repository.states_path)
 		self.apps_path = os.fspath(self.repository.apps_path)
 		self.initialize_apps()
@@ -371,13 +372,16 @@ class BenchApps(MutableSequence):
 	):
 		self.validate_mutation_token(token=token)
 		self.initialize_apps(require_frappe=True)
+		self.validate_mutation_token(token=token)
 		self.set_states(token=token)
+		self.validate_mutation_token(token=token)
 		self._update_states_data(
 			app_name=app_name,
 			app_dir=app_dir,
 			branch=branch,
 			required=required,
 		)
+		self.validate_mutation_token(token=token)
 		self.repository.publish(self.apps, self.states, token=token)
 		self._states_missing = False
 

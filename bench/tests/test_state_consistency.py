@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -229,6 +230,87 @@ def test_mutation_token_is_bench_process_and_lease_bound(tmp_path):
 		repository_one.read_states(token=token)
 
 
+def test_mutation_token_rejects_foreign_thread_before_any_state_io(
+	tmp_path, monkeypatch
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	errors = []
+	state_io = []
+	lock_io = []
+
+	with repository.mutation() as token:
+		assert token.owner_thread_id == threading.get_ident()
+
+		def forbid_state_io(*_args, **_kwargs):
+			state_io.append(True)
+			raise AssertionError("foreign thread reached state I/O")
+
+		def forbid_lock_io():
+			lock_io.append(True)
+			raise AssertionError("foreign thread reached lock I/O")
+
+		monkeypatch.setattr(state_module, "_read_regular_text", forbid_state_io)
+		monkeypatch.setattr(repository._active_lock, "revalidate", forbid_lock_io)
+
+		def read_with_foreign_thread():
+			try:
+				repository.read_states(token=token)
+			except Exception as error:
+				errors.append(error)
+
+		thread = threading.Thread(target=read_with_foreign_thread)
+		thread.start()
+		thread.join(5)
+		assert not thread.is_alive()
+
+	assert len(errors) == 1
+	assert isinstance(errors[0], AppsStateTokenError)
+	assert "different thread" in str(errors[0])
+	assert state_io == []
+	assert lock_io == []
+
+
+def test_two_threads_cannot_use_one_token_to_mix_manifest_generations(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	start = threading.Event()
+	foreign_errors = []
+
+	with repository.mutation() as token:
+		def publish_foreign_generation():
+			start.wait(5)
+			try:
+				repository.publish(
+					["frappe", "foreign"],
+					{"frappe": {"idx": 1}, "foreign": {"idx": 2}},
+					token=token,
+				)
+			except Exception as error:
+				foreign_errors.append(error)
+
+		thread = threading.Thread(target=publish_foreign_generation)
+		thread.start()
+		start.set()
+		repository.publish(
+			["frappe", "owner"],
+			{"frappe": {"idx": 1}, "owner": {"idx": 2}},
+			token=token,
+		)
+		thread.join(5)
+		assert not thread.is_alive()
+
+	assert len(foreign_errors) == 1
+	assert isinstance(foreign_errors[0], AppsStateTokenError)
+	assert json.loads(repository.states_path.read_text(encoding="utf-8")) == {
+		"frappe": {"idx": 1},
+		"owner": {"idx": 2},
+	}
+	assert repository.apps_txt_path.read_text(encoding="utf-8") == "frappe\nowner"
+
+
 def test_repository_lock_times_out_across_processes(tmp_path):
 	test_root = tmp_path.resolve(strict=True)
 	bench_root = _make_layout(test_root)
@@ -240,6 +322,90 @@ def test_repository_lock_times_out_across_processes(tmp_path):
 		)
 
 	assert result == ("timeout", 0.1)
+
+
+def test_root_lock_survives_sites_replacement_and_old_owner_fails_closed(
+	tmp_path, monkeypatch
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root, lock_timeout=0.1)
+	old_sites = bench_root / "sites-old"
+	new_sites = bench_root / "sites"
+	write_attempts = []
+	real_atomic_write = state_module.atomic_write_text
+
+	with repository.mutation() as token:
+		assert repository._active_lock.lock_path.parent == bench_root
+		_assert_contained(test_root, new_sites)
+		new_sites.rename(old_sites)
+		_assert_contained(test_root, new_sites, strict=False)
+		new_sites.mkdir()
+
+		result = _spawn_result(
+			_try_mutation_in_child,
+			(str(bench_root), 0.1),
+		)
+		assert result == ("timeout", 0.1)
+
+		def record_write(path, content, *, mode=None):
+			write_attempts.append(Path(path))
+			return real_atomic_write(path, content, mode=mode)
+
+		monkeypatch.setattr(state_module, "atomic_write_text", record_write)
+		with pytest.raises(AppsStateTokenError, match="filesystem identity"):
+			repository.publish([], {}, token=token)
+
+	assert write_attempts == []
+	assert list(new_sites.iterdir()) == []
+	assert (bench_root / ".apps-state.lock").is_file()
+
+
+@pytest.mark.parametrize("replacement", ["unlink", "replace"])
+def test_locked_state_fails_closed_if_root_lock_inode_changes(
+	tmp_path, monkeypatch, replacement
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	state_io = []
+
+	with repository.mutation() as token:
+		lock_path = repository._active_lock.lock_path
+		_assert_contained(test_root, lock_path)
+		if replacement == "unlink":
+			lock_path.unlink()
+		else:
+			moved_lock = bench_root / ".apps-state.old-lock"
+			_assert_contained(test_root, moved_lock, strict=False)
+			lock_path.rename(moved_lock)
+			_assert_contained(test_root, lock_path, strict=False)
+			lock_path.write_text("replacement", encoding="utf-8")
+
+		def forbid_state_io(*_args, **_kwargs):
+			state_io.append(True)
+			raise AssertionError("state I/O followed an invalid lock inode")
+
+		monkeypatch.setattr(state_module, "_read_regular_text", forbid_state_io)
+		with pytest.raises(AppsStateTokenError, match="filesystem identity"):
+			repository.read_states(token=token)
+
+	assert state_io == []
+
+
+def test_bench_like_stub_falls_back_to_name_for_state_root(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	stub = SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		apps_txt=str(bench_root / "sites" / "apps.txt"),
+	)
+
+	apps = BenchApps(stub)
+
+	assert apps.repository.bench_path == bench_root
+	assert apps.states == {}
 
 
 def test_concurrent_bench_writers_serialize_and_reload_before_update(tmp_path):
