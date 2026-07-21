@@ -3,6 +3,7 @@ import ast
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import warnings
@@ -14,11 +15,36 @@ from bench.app import get_repo_dir
 # imports - module imports
 from bench.exceptions import (
 	AppInstallationError,
-	CommandFailedError,
+	DependencyAuthenticationError,
+	DependencyHTTPError,
+	DependencyParseError,
+	DependencyTransportError,
 	InvalidBranchException,
 	InvalidRemoteException,
 	VersionNotFound,
 )
+from bench.utils.process import ProcessExecutionError, run_checked
+from bench.utils.paths import SafePath, UnsafePathError
+
+
+_DISTRIBUTION_NAME = re.compile(
+	r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+)
+
+
+def _validated_git_branch(branch: str, *, cwd: str) -> str:
+	if not isinstance(branch, str) or not branch:
+		raise ValueError("Git branch name is invalid")
+	if branch == "HEAD":
+		return branch
+	result = run_checked(
+		["git", "check-ref-format", "--branch", branch],
+		capture_output=True,
+		cwd=cwd,
+	)
+	if result.stdout.splitlines() != [branch]:
+		raise ValueError("Git branch name is invalid")
+	return branch
 
 
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
@@ -144,25 +170,39 @@ def get_upstream_version(app, branch=None, bench_path="."):
 		branch = get_current_branch(app, bench_path=bench_path)
 
 	try:
-		subprocess.call(
-			f"git fetch --depth=1 --no-tags upstream {branch}", shell=True, cwd=repo_dir
+		branch = _validated_git_branch(branch, cwd=repo_dir)
+		run_checked(
+			[
+				"git",
+				"fetch",
+				"--depth=1",
+				"--no-tags",
+				"--",
+				"upstream",
+				branch,
+			],
+			cwd=repo_dir,
 		)
-	except CommandFailedError:
-		raise InvalidRemoteException(f"Failed to fetch from remote named upstream for {app}")
+	except (ProcessExecutionError, ValueError):
+		raise InvalidRemoteException(
+			f"Failed to fetch from remote named upstream for {app}"
+		) from None
 
 	try:
-		contents = subprocess.check_output(
-			f"git show upstream/{branch}:{app}/__init__.py",
-			shell=True,
+		contents = run_checked(
+			[
+				"git",
+				"show",
+				f"refs/remotes/upstream/{branch}:{app}/__init__.py",
+			],
+			capture_output=True,
+			merge_stderr=True,
 			cwd=repo_dir,
-			stderr=subprocess.STDOUT,
-		)
-		contents = contents.decode("utf-8")
-	except subprocess.CalledProcessError as e:
-		if b"Invalid object" in e.output:
+		).stdout
+	except ProcessExecutionError as error:
+		if "Invalid object" in (error.output or ""):
 			return None
-		else:
-			raise
+		raise
 	return get_version_from_string(contents)
 
 
@@ -183,33 +223,145 @@ def get_current_branch(app, bench_path="."):
 @lru_cache(maxsize=5)
 def get_required_deps(org, name, branch, deps="hooks.py"):
 	import base64
+	import binascii
 
 	import requests
 
 	git_api_url = f"https://api.github.com/repos/{org}/{name}/contents/{name}/{deps}"
 	params = {"ref": branch or "develop"}
-	res = requests.get(url=git_api_url, params=params).json()
-
-	if "message" in res:
-		git_url = (
-			f"https://raw.githubusercontent.com/{org}/{name}/{params['ref']}/{name}/{deps}"
+	transport_failed = False
+	try:
+		response = requests.get(
+			url=git_api_url,
+			params=params,
+			timeout=(5, 30),
 		)
-		return requests.get(git_url).text
+	except requests.RequestException:
+		transport_failed = True
+	if transport_failed:
+		raise DependencyTransportError() from None
 
-	return base64.decodebytes(res["content"].encode()).decode()
+	status_code = response.status_code
+	if (
+		isinstance(status_code, bool)
+		or not isinstance(status_code, int)
+		or not 100 <= status_code <= 599
+	):
+		raise DependencyParseError() from None
+	if status_code in (401, 403):
+		raise DependencyAuthenticationError(status_code) from None
+	if not 200 <= status_code < 300:
+		raise DependencyHTTPError(status_code) from None
+
+	parse_failed = False
+	try:
+		payload = response.json()
+	except (TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+
+	try:
+		if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+			raise ValueError
+		encoded = payload["content"]
+		if not isinstance(encoded, str):
+			raise TypeError
+		compact = "".join(encoded.split()).encode("ascii")
+		contents = base64.b64decode(compact, validate=True).decode("utf-8")
+	except (
+		binascii.Error,
+		KeyError,
+		TypeError,
+		UnicodeError,
+		ValueError,
+	):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+	return contents
 
 
 def required_apps_from_hooks(required_deps: str, local: bool = False) -> List:
-	import ast
-
-	required_apps_re = re.compile(r"required_apps\s+=\s+(.*)")
-
 	if local:
-		required_deps = pathlib.Path(required_deps).read_text()
+		read_failed = False
+		decode_failed = False
+		try:
+			required_deps = pathlib.Path(required_deps).read_text(encoding="utf-8")
+		except OSError:
+			read_failed = True
+		except UnicodeError:
+			decode_failed = True
+		if read_failed:
+			raise DependencyTransportError() from None
+		if decode_failed:
+			raise DependencyParseError() from None
+	if not isinstance(required_deps, str):
+		raise DependencyParseError() from None
 
-	_req_apps_tag = required_apps_re.search(required_deps)
-	req_apps_tag = _req_apps_tag[1]
-	return ast.literal_eval(req_apps_tag)
+	parse_failed = False
+	try:
+		tree = ast.parse(required_deps)
+	except (SyntaxError, TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+
+	values = []
+	found_statements = set()
+	try:
+		for statement in tree.body:
+			value_node = None
+			if isinstance(statement, ast.Assign) and any(
+				isinstance(target, ast.Name) and target.id == "required_apps"
+				for target in statement.targets
+			):
+				value_node = statement.value
+			elif (
+				isinstance(statement, ast.AnnAssign)
+				and isinstance(statement.target, ast.Name)
+				and statement.target.id == "required_apps"
+			):
+				value_node = statement.value
+			elif (
+				isinstance(statement, ast.AugAssign)
+				and isinstance(statement.target, ast.Name)
+				and statement.target.id == "required_apps"
+			):
+				if not isinstance(statement.op, ast.Add):
+					raise ValueError
+				value_node = statement.value
+
+			if value_node is None:
+				continue
+			found_statements.add(id(statement))
+			literal = ast.literal_eval(value_node)
+			if not isinstance(literal, (list, tuple)) or not all(
+				isinstance(item, str) and item for item in literal
+			):
+				raise ValueError
+			if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+				values = list(literal)
+			else:
+				values.extend(literal)
+
+		for node in ast.walk(tree):
+			if id(node) in found_statements:
+				continue
+			if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and any(
+				isinstance(target, ast.Name) and target.id == "required_apps"
+				for target in (
+					node.targets
+					if isinstance(node, ast.Assign)
+					else (node.target,)
+				)
+			):
+				raise ValueError
+	except (TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+	return values
 
 
 def get_remote(app, bench_path="."):
@@ -240,29 +392,76 @@ def get_app_name_from_setup(contents: str) -> str | None:
 						return kwarg.value.value
 
 
-def get_app_name(bench_path: str, folder_name: str) -> str:
+def _validate_distribution_name(value) -> str:
+	if not isinstance(value, str) or _DISTRIBUTION_NAME.fullmatch(value) is None:
+		raise AppInstallationError("App package name is invalid")
+	return value
+
+
+def get_app_name(
+	bench_path: str,
+	folder_name: str,
+	*,
+	bench_apps=None,
+	token=None,
+) -> str:
 	"""Retrieves `name` attribute of app - equivalent to distribution name
 	of python package. Fetches from pyproject.toml, setup.cfg or setup.py
 	whichever defines it in that order.
 	"""
+	if token is not None and bench_apps is None:
+		raise TypeError("bench_apps is required when borrowing a mutation token")
+	if bench_apps is None:
+		from bench.bench import Bench
+
+		bench_apps = Bench(bench_path).apps
+	bound_name = os.fspath(bench_apps.bench.name)
+	root_argument = getattr(
+		bench_apps.bench, "_root_argument", os.path.abspath(bound_name)
+	)
+	root = SafePath.root_argument(root_argument)
+	if os.fspath(bench_path) != bound_name:
+		try:
+			candidate = SafePath.root_argument(bench_path)
+		except (OSError, UnsafePathError):
+			raise ValueError(
+				"bench_path must identify the supplied BenchApps"
+			) from None
+		if candidate.path != root.path:
+			raise ValueError("bench_path must identify the supplied BenchApps")
+	if token is None:
+		with bench_apps.mutation() as owned_token:
+			return get_app_name(
+				bench_path,
+				folder_name,
+				bench_apps=bench_apps,
+				token=owned_token,
+			)
+	bench_apps.validate_mutation_token(token=token)
+
 	app_name = None
-	apps_path = os.path.join(os.path.abspath(bench_path), "apps")
+	apps_root = SafePath.child_component(root, "apps")
+	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
+		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
+	source = SafePath.child_component(apps_root, folder_name)
+	if source.identity is None or not stat.S_ISDIR(source.identity.mode):
+		raise ValueError(f"App path is not a directory: {source.path}")
 
-	config_py_path = os.path.join(apps_path, folder_name, "setup.cfg")
-	setup_py_path = os.path.join(apps_path, folder_name, "setup.py")
+	config_py_path = os.path.join(source.path, "setup.cfg")
+	setup_py_path = os.path.join(source.path, "setup.py")
 
-	pyproject_path = os.path.join(apps_path, folder_name, "pyproject.toml")
+	pyproject_path = os.path.join(source.path, "pyproject.toml")
 	pyproject = get_pyproject(pyproject_path)
 	if pyproject:
 		app_name = pyproject.get("project", {}).get("name")
 
-	if not app_name and os.path.exists(config_py_path):
+	if app_name is None and os.path.exists(config_py_path):
 		from setuptools.config import read_configuration
 
 		config = read_configuration(config_py_path)
 		app_name = config.get("metadata", {}).get("name")
 
-	if not app_name:
+	if app_name is None:
 		# retrieve app name from setup.py as fallback
 		with open(setup_py_path, "rb") as f:
 			warnings.warn(
@@ -271,14 +470,25 @@ def get_app_name(bench_path: str, folder_name: str) -> str:
 		)
 			app_name = get_app_name_from_setup(f.read().decode("utf-8"))
 
-	if not app_name:
+	if app_name is None:
 		raise AppInstallationError(
-            "Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
-        )
+			"Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
+		)
+	app_name = _validate_distribution_name(app_name)
 
-
-	if app_name and folder_name != app_name:
-		os.rename(os.path.join(apps_path, folder_name), os.path.join(apps_path, app_name))
+	if folder_name != app_name:
+		destination = SafePath.child_component(
+			apps_root,
+			app_name,
+			must_exist=False,
+		)
+		if destination.exists:
+			raise FileExistsError(f"App destination already exists: {destination.path}")
+		bench_apps.validate_mutation_token(token=token)
+		source.revalidate()
+		destination.revalidate()
+		os.rename(source.path, destination.path)
+		bench_apps.validate_mutation_token(token=token)
 		return app_name
 
 	return folder_name
@@ -298,9 +508,21 @@ def get_pyproject(pyproject_path: str) -> Optional[dict]:
 
 
 def check_existing_dir(bench_path, repo_name):
-	cloned_path = os.path.join(bench_path, "apps", repo_name)
-	dir_already_exists = os.path.isdir(cloned_path)
-	return dir_already_exists, cloned_path
+	root = SafePath.root_argument(bench_path)
+	apps_root = SafePath.child_component(root, "apps")
+	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
+		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
+	cloned_path = SafePath.child_component(
+		apps_root,
+		repo_name,
+		must_exist=False,
+		allow_leaf_symlink=True,
+	)
+	dir_already_exists = cloned_path.exists and (
+		cloned_path.leaf_is_symlink
+		or stat.S_ISDIR(cloned_path.identity.mode)
+	)
+	return dir_already_exists, os.fspath(cloned_path.path)
 
 
 def get_current_version(app, bench_path="."):

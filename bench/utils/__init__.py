@@ -2,7 +2,6 @@
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import hashlib
@@ -23,6 +22,7 @@ from bench.exceptions import (
 	CommandFailedError,
 	InvalidRemoteException,
 )
+from bench.utils.process import format_argv, redact_argv, run_checked, run_process
 
 from typing import TYPE_CHECKING
 
@@ -101,14 +101,19 @@ def is_valid_frappe_branch(frappe_path: str, frappe_branch: str):
 	g = Git()
 
 	if frappe_branch:
+		remote_failed = False
 		try:
 			res = g.ls_remote("--heads", "--tags", frappe_path, frappe_branch)
-			if not res:
-				raise InvalidRemoteException(
-					f"Invalid branch or tag: {frappe_branch} for the remote {frappe_path}"
-				)
-		except GitCommandError as e:
-			raise InvalidRemoteException(f"Invalid frappe path: {frappe_path}") from e
+		except GitCommandError:
+			remote_failed = True
+		if remote_failed:
+			raise InvalidRemoteException(
+				"Unable to validate the Frappe Git remote"
+			)
+		if not res:
+			raise InvalidRemoteException(
+				"Requested Frappe branch or tag was not found"
+			)
 
 
 def log(message, level=0, no_log=False, stderr=False):
@@ -177,20 +182,15 @@ def pause_exec(seconds=10):
 
 
 def exec_cmd(cmd, cwd=".", env=None, _raise=True):
-	if env:
-		env.update(os.environ.copy())
-
-	click.secho(f"$ {cmd}", fg="bright_black")
-
-	cwd_info = f"cd {cwd} && " if cwd != "." else ""
-	cmd_log = f"{cwd_info}{cmd}"
-	logger.debug(cmd_log)
-	spl_cmd = split(cmd)
-	return_code = subprocess.call(spl_cmd, cwd=cwd, universal_newlines=True, env=env)
+	argv = split(cmd) if isinstance(cmd, str) else list(cmd)
+	result = run_process(argv, cwd=cwd, env=env, check=False, display=True)
+	return_code = result.returncode
 	if return_code:
-		logger.warning(f"{cmd_log} executed with exit code {return_code}")
 		if _raise:
-			raise CommandFailedError(cmd) from subprocess.CalledProcessError(return_code, cmd)
+			safe_argv = redact_argv(argv)
+			raise CommandFailedError(format_argv(safe_argv)) from subprocess.CalledProcessError(
+				return_code, safe_argv
+			)
 	return return_code
 
 
@@ -257,17 +257,33 @@ def get_git_version() -> float:
 
 
 def get_cmd_output(cmd, cwd=".", _raise=True):
-	output = ""
-	try:
-		output = subprocess.check_output(
-			cmd, cwd=cwd, shell=True, stderr=subprocess.PIPE, encoding="utf-8"
-		).strip()
-	except subprocess.CalledProcessError as e:
-		if e.output:
-			output = e.output
-		elif _raise:
-			raise
-	return output
+	# Public string commands historically support shell syntax. Keep that path for
+	# compatibility while new callers use argv and the shell-free runner below.
+	if isinstance(cmd, str):
+		output = ""
+		try:
+			output = subprocess.check_output(
+				cmd,
+				cwd=cwd,
+				shell=True,
+				stderr=subprocess.PIPE,
+				encoding="utf-8",
+			).strip()
+		except subprocess.CalledProcessError as error:
+			if error.output:
+				output = error.output
+			elif _raise:
+				raise
+		return output
+
+	argv = list(cmd)
+	result = run_process(
+		argv,
+		cwd=cwd,
+		capture_output=True,
+		check=_raise,
+	)
+	return (result.stdout or "").strip()
 
 
 def is_root():
@@ -367,7 +383,7 @@ def run_playbook(playbook_name, extra_vars=None, tag=None):
 	if tag:
 		args.extend(["-t", tag])
 
-	subprocess.check_call(args, cwd=os.path.join(bench.__path__[0], "playbooks"))
+	run_checked(args, cwd=os.path.join(bench.__path__[0], "playbooks"))
 
 
 def find_benches(directory: str = None) -> List:
@@ -494,9 +510,13 @@ def fetch_details_from_tag(
 
 
 def is_git_url(url: str) -> bool:
-	# modified to allow without the tailing .git from https://github.com/jonschlinkert/is-git-url.git
-	pattern = r"(?:git|ssh|https?|\w*@[-\w.]+):(\/\/)?(.*?)(\.git)?(\/?|\#[-\d\w._]+?)$"
-	return bool(re.match(pattern, url))
+	from bench.utils.git import GitUrlParseError, parse_git_url
+
+	try:
+		parse_git_url(url)
+	except GitUrlParseError:
+		return False
+	return True
 
 
 def drop_privileges(uid_name="nobody", gid_name="nogroup"):
