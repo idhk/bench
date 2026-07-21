@@ -19,6 +19,14 @@ def _make_bench(root):
 	return root
 
 
+def _assert_tmp_target(tmp_path, target):
+	tmp_root = tmp_path.resolve()
+	candidate = app_module.Path(os.path.abspath(target))
+	print(f"temporary test root: {tmp_root}")
+	assert candidate.is_relative_to(tmp_root)
+	return candidate
+
+
 def _bound_app(bench, name="demo"):
 	app = object.__new__(App.__wrapped__)
 	app.bench = bench
@@ -40,6 +48,7 @@ def test_app_remove_uses_bound_bench_instead_of_cwd(tmp_path, monkeypatch):
 	bench = Bench.__wrapped__(str(target))
 	app = _bound_app(bench)
 	monkeypatch.chdir(other)
+	_assert_tmp_target(tmp_path, target / "apps" / "demo")
 
 	with bench.apps.mutation() as token:
 		app.remove(no_backup=True, token=token)
@@ -60,6 +69,8 @@ def test_app_archive_is_bound_to_target_and_avoids_collision(tmp_path, monkeypat
 	bench = Bench.__wrapped__(str(target))
 	app = _bound_app(bench)
 	monkeypatch.chdir(other)
+	_assert_tmp_target(tmp_path, active)
+	_assert_tmp_target(tmp_path, target / "archived" / "apps")
 
 	with bench.apps.mutation() as token:
 		app.remove(token=token)
@@ -90,6 +101,7 @@ def test_app_remove_canonicalizes_supported_bench_spellings(
 		(parent / "sibling").mkdir()
 	bench = Bench.__wrapped__(bench_path)
 	app = _bound_app(bench)
+	_assert_tmp_target(tmp_path, active)
 
 	with bench.apps.mutation() as token:
 		app.remove(no_backup=True, token=token)
@@ -105,6 +117,7 @@ def test_app_remove_unlinks_leaf_symlink_without_following_target(tmp_path):
 	(root / "apps" / "demo").symlink_to(referent, target_is_directory=True)
 	bench = Bench.__wrapped__(str(root))
 	app = _bound_app(bench)
+	_assert_tmp_target(tmp_path, root / "apps" / "demo")
 
 	with bench.apps.mutation() as token:
 		app.remove(no_backup=True, token=token)
@@ -113,15 +126,28 @@ def test_app_remove_unlinks_leaf_symlink_without_following_target(tmp_path):
 	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", "nested/app", r"nested\\app", "/tmp/app"])
-def test_app_remove_rejects_non_component_names(tmp_path, name):
+@pytest.mark.parametrize(
+	"name",
+	["", ".", "..", "nested/app", r"nested\\app", None],
+	ids=["empty", "dot", "dotdot", "nested", "backslash", "absolute"],
+)
+def test_app_remove_rejects_non_component_names(tmp_path, monkeypatch, name):
 	root = _make_bench(tmp_path / "bench")
+	monkeypatch.chdir(tmp_path)
+	if name is None:
+		name = str(tmp_path / "absolute-app")
+	target = _assert_tmp_target(tmp_path, root / "apps" / name)
+	target.mkdir(parents=True, exist_ok=True)
+	sentinel = target / "preserve.txt"
+	sentinel.write_text("preserve", encoding="utf-8")
 	bench = Bench.__wrapped__(str(root))
 	app = _bound_app(bench, name=name)
 
 	with bench.apps.mutation() as token:
 		with pytest.raises(UnsafePathError, match="one path component"):
 			app.remove(no_backup=True, token=token)
+
+	assert sentinel.read_text(encoding="utf-8") == "preserve"
 
 
 def test_app_remove_rejects_symlink_ancestor_in_bench_path(tmp_path):
@@ -131,6 +157,7 @@ def test_app_remove_rejects_symlink_ancestor_in_bench_path(tmp_path):
 	alias_parent = tmp_path / "alias parent"
 	alias_parent.symlink_to(real_parent, target_is_directory=True)
 	bench = Bench.__wrapped__(str(alias_parent / "bench"))
+	_assert_tmp_target(tmp_path, alias_parent / "bench" / "apps" / "demo")
 
 	with pytest.raises(AppsStateReadError, match="layout is unavailable"):
 		with bench.apps.mutation():
@@ -160,6 +187,7 @@ def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch
 		"validate_cache_and_get_path",
 		lambda _app_name, _cache_key: cache_path,
 	)
+	_assert_tmp_target(tmp_path, root / "apps" / "demo")
 
 	with bench.apps.mutation() as token:
 		assert app.get_cached(token=token)
@@ -169,8 +197,15 @@ def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch
 	assert not (root / "apps" / "demo").is_symlink()
 
 
-def test_set_cache_rejects_leaf_symlink_without_following_target(tmp_path):
+def test_set_cache_rejects_leaf_symlink_without_following_target(
+	tmp_path, monkeypatch
+):
 	root = _make_bench(tmp_path / "bench")
+	cache_root = tmp_path / "cache"
+	cache_root.mkdir()
+	monkeypatch.setattr(
+		app_module, "get_bench_cache_path", lambda *_args, **_kwargs: cache_root
+	)
 	referent = tmp_path / "external app"
 	(referent / "frontend" / "node_modules").mkdir(parents=True)
 	(referent / "frontend" / "node_modules" / "sentinel").write_text(
@@ -180,6 +215,8 @@ def test_set_cache_rejects_leaf_symlink_without_following_target(tmp_path):
 	bench = Bench.__wrapped__(str(root))
 	app = _bound_app(bench)
 	app.cache_key = "cache-key"
+	_assert_tmp_target(tmp_path, root / "apps" / "demo")
+	_assert_tmp_target(tmp_path, cache_root)
 
 	assert app.set_cache() is False
 	assert (
@@ -201,6 +238,7 @@ def test_remove_unused_node_modules_rejects_symlink_leaf(tmp_path):
 	referent.mkdir()
 	(referent / "sentinel").write_text("preserve", encoding="utf-8")
 	(project / "node_modules").symlink_to(referent, target_is_directory=True)
+	_assert_tmp_target(tmp_path, project / "node_modules")
 
 	with pytest.raises(SymlinkPathError, match="symlink leaf"):
 		app_module.remove_unused_node_modules(app_root)
@@ -253,6 +291,8 @@ def test_get_app_name_rejects_declared_name_that_escapes_apps(tmp_path):
 		'[project]\nname = "../outside"\n', encoding="utf-8"
 	)
 	bench = Bench.__wrapped__(str(root))
+	_assert_tmp_target(tmp_path, source)
+	_assert_tmp_target(tmp_path, root / "outside")
 
 	with bench.apps.mutation() as token:
 		with pytest.raises(UnsafePathError, match="one path component"):
