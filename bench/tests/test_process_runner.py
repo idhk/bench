@@ -1,0 +1,293 @@
+import json
+import logging
+import os
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+import bench
+from bench import PROJECT_NAME
+from bench.exceptions import CommandFailedError
+from bench.utils import exec_cmd, get_cmd_output, run_playbook
+from bench.utils.process import (
+	ProcessExecutionError,
+	redact_argv,
+	run_checked,
+	run_process,
+)
+
+
+def test_run_checked_preserves_argument_boundaries_and_captures_text(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	spaced_argument = test_root / "directory with spaces"
+	assert spaced_argument.parent == test_root
+
+	result = run_checked(
+		[
+			sys.executable,
+			"-c",
+			"import json, sys; print(json.dumps(sys.argv[1:]))",
+			str(spaced_argument),
+		],
+		capture_output=True,
+	)
+
+	assert json.loads(result.stdout) == [str(spaced_argument)]
+
+
+def test_run_checked_copies_environment_with_caller_precedence(monkeypatch):
+	variable = "BENCH_TEST_PROCESS_ENV"
+	monkeypatch.setenv(variable, "parent-value")
+	overrides = {variable: "caller-value"}
+	original = overrides.copy()
+
+	result = run_checked(
+		[
+			sys.executable,
+			"-c",
+			f"import os; print(os.environ[{variable!r}])",
+		],
+		env=overrides,
+		capture_output=True,
+	)
+
+	assert result.stdout.strip() == "caller-value"
+	assert overrides == original
+	assert os.environ[variable] == "parent-value"
+
+
+@pytest.mark.parametrize(
+	("argv", "expected"),
+	[
+		(
+			["tool", "--admin-password", "VALUE_TO_HIDE", "--format", "json"],
+			["tool", "--admin-password", "<redacted>", "--format", "json"],
+		),
+		(
+			["tool", "--api_token=VALUE_TO_HIDE", "--cache-key=visible"],
+			["tool", "--api_token=<redacted>", "--cache-key=visible"],
+		),
+		(
+			[
+				"tool",
+				"--remote=https://account:VALUE_TO_HIDE@example.invalid/repo"
+				"?token=VALUE_TO_HIDE",
+			],
+			[
+				"tool",
+				"--remote=https://<redacted>@example.invalid/repo"
+				"?token=<redacted>",
+			],
+		),
+	],
+)
+def test_redact_argv_handles_sensitive_long_options_without_mutating(argv, expected):
+	original = argv.copy()
+
+	assert redact_argv(argv) == expected
+	assert argv == original
+
+
+def test_redact_argv_handles_urls_environment_assignments_and_control_characters():
+	argv = [
+		"tool",
+		"ACCESS_TOKEN=VALUE_TO_HIDE",
+		"https://account:VALUE_TO_HIDE@git.example.invalid/org/repo.git"
+		"?token=VALUE_TO_HIDE&view=summary",
+		"line one\nline two\r\x1b",
+	]
+
+	assert redact_argv(argv) == [
+		"tool",
+		"ACCESS_TOKEN=<redacted>",
+		"https://<redacted>@git.example.invalid/org/repo.git"
+		"?token=<redacted>&view=summary",
+		"line one\\nline two\\r\\x1b",
+	]
+
+
+@pytest.mark.parametrize(
+	("argv", "expected"),
+	[
+		(
+			["tool", "set-admin-password", "VALUE_TO_HIDE"],
+			["tool", "set-admin-password", "<redacted>"],
+		),
+		(
+			["tool", "set-password", "account-name", "VALUE_TO_HIDE"],
+			["tool", "set-password", "account-name", "<redacted>"],
+		),
+	],
+)
+def test_redact_argv_handles_known_positional_password_commands(argv, expected):
+	original = argv.copy()
+
+	assert redact_argv(argv) == expected
+	assert argv == original
+
+
+def test_run_checked_redacts_console_log_and_failure(tmp_path, caplog, capsys):
+	test_root = tmp_path.resolve(strict=True)
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(7)",
+		"--admin-password",
+		"VALUE_TO_HIDE",
+	]
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	rendered = capsys.readouterr().out + caplog.text + str(failure.value)
+	assert "VALUE_TO_HIDE" not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.returncode == 7
+
+
+def test_exec_cmd_compat_accepts_argv_and_preserves_env_mapping(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	variable = "BENCH_TEST_EXEC_CMD_ENV"
+	monkeypatch.setenv(variable, "parent-value")
+	overrides = {variable: "caller-value"}
+	original = overrides.copy()
+
+	return_code = exec_cmd(
+		[
+			sys.executable,
+			"-c",
+			f"import os, sys; sys.exit(os.environ[{variable!r}] != 'caller-value')",
+		],
+		cwd=test_root,
+		env=overrides,
+	)
+
+	assert return_code == 0
+	assert overrides == original
+
+
+def test_get_cmd_output_compat_accepts_argv_and_checks_status(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	assert (
+		get_cmd_output(
+			[sys.executable, "-c", "print('captured-value')"], cwd=test_root
+		)
+		== "captured-value"
+	)
+
+	with pytest.raises(subprocess.CalledProcessError) as failure:
+		get_cmd_output(
+			[
+				sys.executable,
+				"-c",
+				"raise SystemExit(9)",
+				"--api-token",
+				"VALUE_TO_HIDE",
+			],
+			cwd=test_root,
+		)
+
+	assert failure.value.returncode == 9
+	assert "VALUE_TO_HIDE" not in str(failure.value)
+
+
+def test_exec_cmd_compat_raises_exact_safe_error(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+
+	with pytest.raises(CommandFailedError) as failure:
+		exec_cmd(
+			[
+				sys.executable,
+				"-c",
+				"raise SystemExit(8)",
+				"--password",
+				"VALUE_TO_HIDE",
+			],
+			cwd=test_root,
+		)
+
+	assert type(failure.value) is CommandFailedError
+	assert "VALUE_TO_HIDE" not in str(failure.value)
+	assert "VALUE_TO_HIDE" not in repr(failure.value.__cause__)
+
+
+@pytest.mark.parametrize("invalid_argv", ["tool --version", b"tool", []])
+def test_run_process_rejects_non_argv_inputs(invalid_argv):
+	with pytest.raises((TypeError, ValueError)):
+		run_process(invalid_argv)
+
+
+def test_run_process_can_return_an_unchecked_status(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	result = run_process(
+		[sys.executable, "-c", "raise SystemExit(6)"],
+		cwd=test_root,
+		check=False,
+	)
+
+	assert result.returncode == 6
+
+
+def test_get_cmd_output_compat_handles_string_and_stderr_merge(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	command = shlex.join(
+		[
+			sys.executable,
+			"-c",
+			"import sys; print('stdout-value'); print('stderr-value', file=sys.stderr)",
+		]
+	)
+
+	output = get_cmd_output(f"{command} 2>&1", cwd=test_root)
+
+	assert output.splitlines() == ["stderr-value", "stdout-value"] or set(
+		output.splitlines()
+	) == {"stdout-value", "stderr-value"}
+
+
+def test_get_cmd_output_string_compat_preserves_pipeline():
+	assert get_cmd_output("printf x | tr x y") == "y"
+
+
+def test_get_cmd_output_compat_can_explicitly_return_failed_stdout(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	output = get_cmd_output(
+		[sys.executable, "-c", "print('partial-value'); raise SystemExit(5)"],
+		cwd=test_root,
+		_raise=False,
+	)
+
+	assert output == "partial-value"
+
+
+def test_run_playbook_failure_redacts_sensitive_extra_vars(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	package_root = test_root / "bench-package"
+	playbooks = package_root / "playbooks"
+	bin_dir = test_root / "bin"
+	playbooks.mkdir(parents=True)
+	bin_dir.mkdir()
+	assert package_root.resolve().is_relative_to(test_root)
+	assert bin_dir.resolve().is_relative_to(test_root)
+
+	for executable_name in ("ansible", "ansible-playbook"):
+		executable = bin_dir / executable_name
+		executable.write_text("#!/bin/sh\nexit 4\n", encoding="utf-8")
+		executable.chmod(0o700)
+		assert executable.resolve().is_relative_to(test_root)
+
+	monkeypatch.setattr(bench, "__path__", [str(package_root)])
+	monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+	with pytest.raises(subprocess.CalledProcessError) as failure:
+		run_playbook(
+			"site.yml", extra_vars={"admin_password": "VALUE_TO_HIDE"}
+		)
+
+	assert "VALUE_TO_HIDE" not in str(failure.value)
+	assert "VALUE_TO_HIDE" not in repr(failure.value.cmd)

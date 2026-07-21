@@ -1,0 +1,259 @@
+"""Structured subprocess helpers.
+
+New callers should pass an argument vector to this module instead of building a
+shell command string.  Compatibility wrappers for the historic string APIs live
+in :mod:`bench.utils`.
+"""
+
+import json
+import logging
+import os
+import re
+import shlex
+import subprocess
+import unicodedata
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
+
+import click
+
+from bench import PROJECT_NAME
+
+
+REDACTED = "<redacted>"
+_SENSITIVE_OPTION_PARTS = {
+	"credential",
+	"credentials",
+	"passwd",
+	"password",
+	"secret",
+	"token",
+}
+_SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
+_KNOWN_POSITIONAL_SECRETS = {
+	"set-admin-password": (0,),
+	"set-password": (1,),
+}
+logger = logging.getLogger(PROJECT_NAME)
+
+
+class ProcessExecutionError(subprocess.CalledProcessError):
+	"""A checked-process failure that retains only display-safe argv."""
+
+	def __init__(self, result: subprocess.CompletedProcess[str], safe_argv: list[str]):
+		super().__init__(
+			result.returncode,
+			safe_argv,
+			output=result.stdout,
+			stderr=result.stderr,
+		)
+
+
+def _is_sensitive_name(name: str) -> bool:
+	normalized = name.lstrip("-").replace("_", "-").casefold()
+	parts = set(filter(None, normalized.split("-")))
+	return bool(parts & _SENSITIVE_OPTION_PARTS) or any(
+		key_option in normalized for key_option in _SENSITIVE_KEY_OPTIONS
+	)
+
+
+def _redact_url(value: str) -> str:
+	if "://" not in value:
+		return value
+	try:
+		parts = urlsplit(value)
+	except ValueError:
+		return value
+	if not parts.scheme or not parts.netloc:
+		return value
+
+	netloc = parts.netloc
+	if "@" in netloc:
+		_netloc_userinfo, host = netloc.rsplit("@", 1)
+		netloc = f"{REDACTED}@{host}"
+
+	query_parts = []
+	for query_part in parts.query.split("&"):
+		if "=" in query_part:
+			key, value = query_part.split("=", 1)
+			if _is_sensitive_name(unquote_plus(key)):
+				value = REDACTED
+			query_part = f"{key}={value}"
+		query_parts.append(query_part)
+
+	return urlunsplit(
+		(parts.scheme, netloc, parts.path, "&".join(query_parts), parts.fragment)
+	)
+
+
+def _redact_json(value: str) -> str:
+	try:
+		parsed = json.loads(value)
+	except (TypeError, ValueError):
+		return _redact_url(value)
+
+	def redact(item):
+		if isinstance(item, dict):
+			return {
+				key: REDACTED if _is_sensitive_name(str(key)) else redact(nested)
+				for key, nested in item.items()
+			}
+		if isinstance(item, list):
+			return [redact(nested) for nested in item]
+		if isinstance(item, str):
+			return _redact_url(item)
+		return item
+
+	return json.dumps(redact(parsed), sort_keys=True)
+
+
+def _escape_control_characters(value: str) -> str:
+	def escape(character: str) -> str:
+		if unicodedata.category(character)[0] != "C":
+			return character
+		codepoint = ord(character)
+		if character == "\n":
+			return r"\n"
+		if character == "\r":
+			return r"\r"
+		if character == "\t":
+			return r"\t"
+		if codepoint <= 0xFF:
+			return f"\\x{codepoint:02x}"
+		if codepoint <= 0xFFFF:
+			return f"\\u{codepoint:04x}"
+		return f"\\U{codepoint:08x}"
+
+	return "".join(escape(character) for character in value)
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+	"""Return a display-only copy with unambiguous sensitive values hidden.
+
+	Dynamic commands, ambiguous short flags, and other positional arguments need
+	parsed Click metadata at the CLI boundary; this generic helper intentionally
+	redacts only the known positional password commands below.
+	"""
+	redacted = _argv_copy(argv)
+	original = redacted.copy()
+	index = 0
+	while index < len(redacted):
+		token = redacted[index]
+		if token.startswith("--") and "=" in token:
+			option, value = token.split("=", 1)
+			if _is_sensitive_name(option):
+				redacted[index] = f"{option}={REDACTED}"
+			else:
+				redacted[index] = f"{option}={_redact_json(value)}"
+		elif token.startswith("--") and _is_sensitive_name(token):
+			if index + 1 < len(redacted):
+				redacted[index + 1] = REDACTED
+				index += 1
+		elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+			name, value = token.split("=", 1)
+			redacted[index] = (
+				f"{name}={REDACTED}"
+				if _is_sensitive_name(name)
+				else f"{name}={_redact_url(value)}"
+			)
+		else:
+			redacted[index] = _redact_json(token)
+		index += 1
+
+	for command_index, token in enumerate(original):
+		command = token.replace("_", "-").casefold()
+		for offset in _KNOWN_POSITIONAL_SECRETS.get(command, ()):
+			secret_index = command_index + offset + 1
+			if secret_index < len(redacted):
+				redacted[secret_index] = REDACTED
+
+	return [_escape_control_characters(token) for token in redacted]
+
+
+def format_argv(argv: Sequence[str]) -> str:
+	"""Format a redacted argv copy for human-readable output."""
+	return shlex.join(redact_argv(argv))
+
+
+def _argv_copy(argv: Sequence[str]) -> list[str]:
+	if isinstance(argv, (str, bytes)):
+		raise TypeError("argv must be a sequence of strings, not a command string")
+
+	result = list(argv)
+	if not result:
+		raise ValueError("argv must not be empty")
+	if not all(isinstance(argument, str) for argument in result):
+		raise TypeError("argv must contain only strings")
+	return result
+
+
+def run_process(
+	argv: Sequence[str],
+	*,
+	cwd: str | os.PathLike[str] | None = None,
+	env: Mapping[str, str] | None = None,
+	capture_output: bool = False,
+	check: bool = True,
+	display: bool = False,
+	merge_stderr: bool = False,
+) -> subprocess.CompletedProcess[str]:
+	"""Run one process without a shell and return its completed result."""
+	process_argv = _argv_copy(argv)
+	safe_argv = redact_argv(process_argv)
+	child_env = os.environ.copy()
+	if env is not None:
+		child_env.update(dict(env))
+
+	if display:
+		click.secho(f"$ {shlex.join(safe_argv)}", fg="bright_black")
+	safe_cwd = _escape_control_characters(os.fspath(cwd)) if cwd is not None else None
+	logger.debug("cwd=%r argv=%r", safe_cwd, safe_argv)
+
+	output_options = {}
+	if capture_output:
+		output_options = {
+			"stdout": subprocess.PIPE,
+			"stderr": subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+		}
+
+	result = subprocess.run(
+		process_argv,
+		cwd=Path(cwd) if cwd is not None else None,
+		env=child_env,
+		shell=False,
+		check=False,
+		text=True,
+		**output_options,
+	)
+	if result.returncode:
+		logger.warning(
+			"cwd=%r argv=%r exited with status %d",
+			safe_cwd,
+			safe_argv,
+			result.returncode,
+		)
+		if check:
+			raise ProcessExecutionError(result, safe_argv) from None
+	return result
+
+
+def run_checked(
+	argv: Sequence[str],
+	*,
+	cwd: str | os.PathLike[str] | None = None,
+	env: Mapping[str, str] | None = None,
+	capture_output: bool = False,
+	display: bool = False,
+	merge_stderr: bool = False,
+) -> subprocess.CompletedProcess[str]:
+	"""Run one process and raise when it exits unsuccessfully."""
+	return run_process(
+		argv,
+		cwd=cwd,
+		env=env,
+		capture_output=capture_output,
+		check=True,
+		display=display,
+		merge_stderr=merge_stderr,
+	)
