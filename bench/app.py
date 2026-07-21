@@ -32,7 +32,6 @@ from bench.utils import (
 	get_available_folder_name,
 	get_bench_cache_path,
 	is_bench_directory,
-	is_git_url,
 	is_valid_frappe_branch,
 	log,
 	run_frappe_cmd,
@@ -42,6 +41,7 @@ from bench.utils import (
 from bench.utils.bench import build_assets, install_python_dev_dependencies
 from bench.utils.process import run_checked
 from bench.utils.paths import SafePath, UnsafePathError
+from bench.utils.git import GitUrlParseError, parse_git_url
 from bench.utils.render import step
 
 if typing.TYPE_CHECKING:
@@ -119,8 +119,22 @@ class AppMeta:
 		class Healthcare(AppConfig):
 				dependencies = [{"frappe/erpnext": "~13.17.0"}]
 		"""
-		self.name = name.rstrip("/")
+		self.git_url = None
+		self._git_url_error = None
+		try:
+			self.git_url = parse_git_url(name)
+		except GitUrlParseError as error:
+			candidate = name.lstrip()
+			if candidate.startswith(("git://", "http://", "https://", "ssh://")) or re.match(
+				r"^[^/@\s]+@[^/:\s]+:", candidate
+			):
+				self._git_url_error = error
+		self.name = self.git_url.original if self.git_url else name.rstrip("/")
 		self.remote_server = "github.com"
+		self.remote_port = None
+		self.remote_user = None
+		self.remote_scheme = "https"
+		self.namespace = ()
 		self.to_clone = to_clone
 		self.on_disk = False
 		self.use_ssh = False
@@ -150,15 +164,18 @@ class AppMeta:
 			self.from_apps = True
 			self._setup_details_from_mounted_disk()
 
+		# fetch meta for repo from remote git server - traditional get-app url
+		elif self.git_url is not None:
+			self.is_url = True
+			self.__setup_details_from_git()
+
+		elif self._git_url_error is not None:
+			raise self._git_url_error from None
+
 		# fetch meta for repo on mounted disk
 		elif os.path.exists(self.mount_path):
 			self.on_disk = True
 			self._setup_details_from_mounted_disk()
-
-		# fetch meta for repo from remote git server - traditional get-app url
-		elif is_git_url(self.name):
-			self.is_url = True
-			self.__setup_details_from_git()
 
 		# fetch meta from new styled name tags & first party apps on github
 		else:
@@ -189,22 +206,26 @@ class AppMeta:
 		self.tag = self.tag or self.branch
 
 	def __setup_details_from_git(self, url=None):
-		name = url if url else self.name
-		if name.startswith("git@") or name.startswith("ssh://"):
-			self.use_ssh = True
-			_first_part, _second_part = name.rsplit(":", 1)
-			self.remote_server = _first_part.split("@")[-1]
-			self.org, _repo = _second_part.rsplit("/", 1)
-		else:
-			protocal = "https://" if "https://" in name else "http://"
-			self.remote_server, self.org, _repo = name.replace(protocal, "").rsplit("/", 2)
-
+		parsed = parse_git_url(url) if url is not None else self.git_url
+		if parsed is None:
+			raise GitUrlParseError("Git URL metadata is unavailable")
+		self.git_url = parsed
+		self.remote_server = parsed.remote.host
+		self.remote_port = parsed.remote.port
+		self.remote_user = parsed.remote.user
+		self.remote_scheme = parsed.remote.scheme
+		self.namespace = parsed.namespace
+		self.org = "/".join(parsed.namespace)
+		self.use_ssh = parsed.form == "scp" or parsed.remote.scheme == "ssh"
 		self.tag = self.branch
-		self.repo = _repo.split(".")[0]
+		self.repo = parsed.repository
 
 	@property
 	def url(self):
-		if self.is_url or self.from_apps or self.on_disk:
+		if self.is_url:
+			return self.git_url.original
+
+		if self.from_apps or self.on_disk:
 			return self.name
 
 		if self.use_ssh:
@@ -213,10 +234,21 @@ class AppMeta:
 		return self.get_http_url()
 
 	def get_http_url(self):
-		return f"https://{self.remote_server}/{self.org}/{self.repo}.git"
+		host = f"[{self.remote_server}]" if ":" in self.remote_server else self.remote_server
+		port = f":{self.remote_port}" if self.remote_port is not None else ""
+		return f"https://{host}{port}/{self.org}/{self.repo}.git"
 
 	def get_ssh_url(self):
-		return f"git@{self.remote_server}:{self.org}/{self.repo}.git"
+		user = self.remote_user or "git"
+		if self.remote_port is not None or ":" in self.remote_server:
+			host = (
+				f"[{self.remote_server}]"
+				if ":" in self.remote_server
+				else self.remote_server
+			)
+			port = f":{self.remote_port}" if self.remote_port is not None else ""
+			return f"ssh://{user}@{host}{port}/{self.org}/{self.repo}.git"
+		return f"{user}@{self.remote_server}:{self.org}/{self.repo}.git"
 
 
 @lru_cache(maxsize=None)
