@@ -1,6 +1,7 @@
 # imports - standard imports
 from functools import lru_cache
 import os
+import re
 import shutil
 import sys
 import logging
@@ -48,6 +49,17 @@ if TYPE_CHECKING:
 	from bench.app import App
 
 logger = logging.getLogger(bench.PROJECT_NAME)
+
+_GIT_OBJECT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+
+
+def _parse_git_commit_id(output: str) -> str:
+	lines = output.splitlines() if isinstance(output, str) else []
+	if len(lines) != 1 or _GIT_OBJECT_ID.fullmatch(lines[0]) is None:
+		raise AppsStateInvariantError(
+			"Git commit resolution must return exactly one 40- or 64-hex object id"
+		)
+	return lines[0]
 
 
 class Base:
@@ -307,11 +319,18 @@ class BenchApps(MutableSequence):
 						cwd=app_dir,
 					).stdout.rstrip()
 
-				commit_hash = run_checked(
-					["git", "rev-parse", branch],
+				commit_result = run_checked(
+					[
+						"git",
+						"rev-parse",
+						"--verify",
+						"--end-of-options",
+						f"{branch}^{{commit}}",
+					],
 					capture_output=True,
 					cwd=app_dir,
-				).stdout.rstrip()
+				)
+				commit_hash = _parse_git_commit_id(commit_result.stdout)
 
 			self.states[app_name] = {
 				"is_repo": is_repo,

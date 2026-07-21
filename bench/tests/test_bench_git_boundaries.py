@@ -1,11 +1,57 @@
 from types import SimpleNamespace
 import subprocess
 
+import pytest
+
 import bench.bench as bench_module
 from bench.bench import BenchApps
+from bench.utils.process import ProcessExecutionError
+from bench.utils.state import AppsStateInvariantError
 
 
-def test_update_apps_states_keeps_git_ref_in_one_argv_element(tmp_path, monkeypatch):
+def _make_real_git_bench(test_root):
+	bench_root = test_root / "bench"
+	app_path = bench_root / "apps" / "demo"
+	frappe_path = bench_root / "apps" / "frappe"
+	sites_path = bench_root / "sites"
+	for name, path in (("demo", app_path), ("frappe", frappe_path)):
+		package_path = path / name
+		package_path.mkdir(parents=True)
+		for marker in ("hooks.py", "modules.txt", "patches.txt"):
+			(package_path / marker).write_text("", encoding="utf-8")
+	sites_path.mkdir()
+	(sites_path / "apps.json").write_text("{}", encoding="utf-8")
+
+	commands = [
+		["git", "init"],
+		["git", "config", "user.email", "bench-git-boundary@example.invalid"],
+		["git", "config", "user.name", "Bench Git Boundary Test"],
+		["git", "config", "commit.gpgsign", "false"],
+		["git", "add", "."],
+		["git", "commit", "-m", "test fixture"],
+	]
+	for argv in commands:
+		subprocess.run(argv, cwd=app_path, capture_output=True, check=True, text=True)
+	commit_id = subprocess.run(
+		["git", "rev-parse", "HEAD"],
+		cwd=app_path,
+		capture_output=True,
+		check=True,
+		text=True,
+	).stdout.strip()
+	return bench_root, app_path, sites_path, commit_id
+
+
+@pytest.mark.parametrize(
+	"commit_id",
+	[
+		"0123456789abcdef0123456789abcdef01234567",
+		"a" * 64,
+	],
+)
+def test_update_apps_states_keeps_git_ref_in_one_argv_element(
+	tmp_path, monkeypatch, commit_id
+):
 	test_root = tmp_path.resolve(strict=True)
 	bench_root = test_root / "bench"
 	app_path = bench_root / "apps" / "demo"
@@ -33,7 +79,7 @@ def test_update_apps_states_keeps_git_ref_in_one_argv_element(tmp_path, monkeypa
 	)
 
 	calls = []
-	outputs = iter(["topic/ref-marker\n", "0123456789abcdef\n"])
+	outputs = iter(["topic/ref-marker\n", f"{commit_id}\n"])
 
 	def fake_run_checked(argv, **kwargs):
 		calls.append((argv, kwargs))
@@ -54,11 +100,117 @@ def test_update_apps_states_keeps_git_ref_in_one_argv_element(tmp_path, monkeypa
 			{"capture_output": True, "cwd": str(app_path)},
 		),
 		(
-			["git", "rev-parse", "topic/ref-marker"],
+			[
+				"git",
+				"rev-parse",
+				"--verify",
+				"--end-of-options",
+				"topic/ref-marker^{commit}",
+			],
 			{"capture_output": True, "cwd": str(app_path)},
 		),
 	]
 	assert apps.states["demo"]["resolution"] == {
 		"branch": "topic/ref-marker",
-		"commit_hash": "0123456789abcdef",
+		"commit_hash": commit_id,
 	}
+
+
+@pytest.mark.parametrize(
+	"git_output",
+	[
+		"",
+		"\n",
+		f"{'a' * 39}\n",
+		f"{'a' * 41}\n",
+		f"{'g' * 40}\n",
+		f"{'a' * 40}\n{'b' * 40}\n",
+		f"{'a' * 40}\n\n",
+	],
+)
+def test_update_apps_states_rejects_ambiguous_or_invalid_commit_output(
+	tmp_path, monkeypatch, git_output
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = test_root / "bench"
+	app_path = bench_root / "apps" / "demo"
+	frappe_path = bench_root / "apps" / "frappe"
+	sites_path = bench_root / "sites"
+	for name, path in (("demo", app_path), ("frappe", frappe_path)):
+		package_path = path / name
+		package_path.mkdir(parents=True)
+		for marker in ("hooks.py", "modules.txt", "patches.txt"):
+			(package_path / marker).write_text("", encoding="utf-8")
+	sites_path.mkdir()
+	states_path = sites_path / "apps.json"
+	states_path.write_text("{}", encoding="utf-8")
+	apps = BenchApps(SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
+		apps_txt=str(sites_path / "apps.txt"),
+	))
+
+	monkeypatch.setattr(bench_module, "is_git_repo", lambda _path: True)
+	monkeypatch.setattr(
+		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
+	)
+	monkeypatch.setattr(
+		bench_module,
+		"run_checked",
+		lambda _argv, **_kwargs: SimpleNamespace(stdout=git_output),
+	)
+
+	with pytest.raises(AppsStateInvariantError, match="object id"):
+		apps.update_apps_states(app_name="demo", branch="topic/ref")
+
+	assert states_path.read_text(encoding="utf-8") == "{}"
+	assert not (sites_path / "apps.txt").exists()
+	assert not (sites_path / ".apps-state.pending.json").exists()
+
+
+def test_update_apps_states_resolves_commit_in_a_real_git_repository(
+	tmp_path, monkeypatch
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root, _app_path, sites_path, expected_commit = _make_real_git_bench(
+		test_root
+	)
+	apps = BenchApps(SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
+		apps_txt=str(sites_path / "apps.txt"),
+	))
+	monkeypatch.setattr(
+		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
+	)
+
+	apps.update_apps_states(app_name="demo", branch="HEAD")
+
+	assert apps.states["demo"]["resolution"] == {
+		"branch": "HEAD",
+		"commit_hash": expected_commit,
+	}
+
+
+def test_option_shaped_git_ref_fails_without_publishing_state(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root, _app_path, sites_path, _commit_id = _make_real_git_bench(test_root)
+	states_path = sites_path / "apps.json"
+	apps = BenchApps(SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
+		apps_txt=str(sites_path / "apps.txt"),
+	))
+	monkeypatch.setattr(
+		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
+	)
+
+	with pytest.raises(ProcessExecutionError):
+		apps.update_apps_states(app_name="demo", branch="--all")
+
+	assert states_path.read_text(encoding="utf-8") == "{}"
+	assert not (sites_path / "apps.txt").exists()
+	assert not (sites_path / ".apps-state.pending.json").exists()
