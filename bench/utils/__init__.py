@@ -2,7 +2,6 @@
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import hashlib
@@ -506,9 +505,13 @@ def fetch_details_from_tag(
 
 
 def is_git_url(url: str) -> bool:
-	# modified to allow without the tailing .git from https://github.com/jonschlinkert/is-git-url.git
-	pattern = r"(?:git|ssh|https?|\w*@[-\w.]+):(\/\/)?(.*?)(\.git)?(\/?|\#[-\d\w._]+?)$"
-	return bool(re.match(pattern, url))
+	from bench.utils.git import GitUrlParseError, parse_git_url
+
+	try:
+		parse_git_url(url)
+	except GitUrlParseError:
+		return False
+	return True
 
 
 def drop_privileges(uid_name="nobody", gid_name="nogroup"):
