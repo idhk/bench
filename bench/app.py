@@ -279,28 +279,17 @@ class AppMeta:
 		self.branch = branch
 		self.app_name = None
 		self.git_repo = None
-		self.is_repo = (
-			is_git_repo(app_path=get_repo_dir(self.name))
-			if os.path.exists(get_repo_dir(self.name))
-			else True
-		)
 		file_path = _file_url_path(self.name)
 		self.mount_path = file_path or os.path.abspath(
 			os.path.join(urlparse(self.name).netloc, urlparse(self.name).path)
 		)
-		self.setup_details()
-
-	def setup_details(self):
-		# support for --no-git
-		if not self.is_repo:
-			self.repo = self.app_name = self.name
-			return
-		# fetch meta from installed apps
-		mounted_app = None
-		if self.bench:
+		self._bound_app_guard = None
+		bench_instance = getattr(self, "bench", None)
+		bound_component = False
+		if bench_instance is not None:
 			try:
 				candidate = _app_path_guard(
-					self.bench,
+					bench_instance,
 					self.name,
 					must_exist=False,
 					allow_leaf_symlink=True,
@@ -308,11 +297,37 @@ class AppMeta:
 			except (OSError, UnsafePathError):
 				pass
 			else:
+				bound_component = True
 				if candidate.exists:
 					candidate.revalidate()
-					mounted_app = candidate.path
-		if mounted_app is not None:
-			self.mount_path = str(mounted_app)
+					self._bound_app_guard = candidate
+					self.mount_path = str(candidate.path)
+		if self._bound_app_guard is not None:
+			self.is_repo = is_git_repo(app_path=self.mount_path)
+		elif bench_instance is not None and bound_component:
+			self.is_repo = True
+		else:
+			legacy_repo_dir = get_repo_dir(self.name)
+			self.is_repo = (
+				is_git_repo(app_path=legacy_repo_dir)
+				if os.path.exists(legacy_repo_dir)
+				else True
+			)
+		self.setup_details()
+
+	def setup_details(self):
+		# support for --no-git
+		if not self.is_repo:
+			if self._bound_app_guard is not None:
+				self.from_apps = True
+				self.repo = self.app_name = self._bound_app_guard.path.name
+			else:
+				self.repo = self.app_name = self.name
+			return
+		# fetch meta from installed apps
+		if self._bound_app_guard is not None:
+			self._bound_app_guard.revalidate()
+			self.mount_path = str(self._bound_app_guard.path)
 			self.from_apps = True
 			self._setup_details_from_mounted_disk()
 

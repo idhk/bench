@@ -5,6 +5,7 @@ import pytest
 
 import bench.app as app_module
 from bench.app import App
+from bench.bench import Bench
 from bench.utils.git import GitUrlParseError
 
 
@@ -230,3 +231,38 @@ def test_mounted_repository_rejects_malformed_network_remote(tmp_path, monkeypat
 
 	with pytest.raises(GitUrlParseError):
 		App.__wrapped__(str(repository), bench=None)
+
+
+def test_bound_app_is_repo_probe_uses_original_bench_after_chdir(
+	tmp_path, monkeypatch
+):
+	target = tmp_path / "target bench"
+	decoy = tmp_path / "decoy bench"
+	for root in (target, decoy):
+		for relative in ("apps", "sites", "config", "logs", "config/pids"):
+			(root / relative).mkdir(parents=True, exist_ok=True)
+	(target / "apps" / "demo").mkdir()
+	(decoy / "apps" / "demo").mkdir()
+	(decoy / "apps" / "demo" / "sentinel").write_text(
+		"decoy", encoding="utf-8"
+	)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (target / "apps" / "demo").resolve().is_relative_to(tmp_path.resolve())
+	subprocess.run(
+		["git", "init"],
+		cwd=target / "apps" / "demo",
+		check=True,
+		capture_output=True,
+	)
+	monkeypatch.chdir(target)
+	bench = Bench.__wrapped__(".")
+	monkeypatch.chdir(decoy)
+
+	app = App.__wrapped__("demo", bench=bench)
+
+	assert app.is_repo is True
+	assert app.from_apps is True
+	assert app.mount_path == str((target / "apps" / "demo").resolve())
+	assert (decoy / "apps" / "demo" / "sentinel").read_text(
+		encoding="utf-8"
+	) == "decoy"
