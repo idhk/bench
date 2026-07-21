@@ -164,6 +164,55 @@ def test_redact_argv_fails_safe_for_ambiguous_fragments_but_keeps_plain_anchors(
 	]
 
 
+def test_redact_argv_fails_safe_for_percent_encoded_query_separators():
+	argv = [
+		"tool",
+		"https://example.invalid/repo?access_token%3DQUERY_MARKER",
+		"https://example.invalid/repo?view=x%26access_token%3DQUERY_MARKER",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"https://example.invalid/repo?<redacted>",
+		"https://example.invalid/repo?<redacted>",
+	]
+	assert argv == original
+
+
+@pytest.mark.parametrize(
+	("url", "expected"),
+	[
+		(
+			"https://example.invalid/repo?view=summary&access_token=STANDARD_MARKER",
+			"https://example.invalid/repo?view=summary&access_token=<redacted>",
+		),
+		(
+			"https://example.invalid/repo?access%5Ftoken=ENCODED_KEY_MARKER",
+			"https://example.invalid/repo?access%5Ftoken=<redacted>",
+		),
+		(
+			"https://example.invalid/repo?view=hello%20world"
+			"&redirect=https%3A%2F%2Fmirror.invalid/repo#release%20notes",
+			"https://example.invalid/repo?view=hello%20world"
+			"&redirect=https%3A%2F%2Fmirror.invalid/repo#release%20notes",
+		),
+		(
+			"https://account:USERINFO_MARKER@example.invalid/repo?view=summary",
+			"https://<redacted>@example.invalid/repo?view=summary",
+		),
+	],
+)
+def test_redact_argv_handles_unambiguous_url_components_without_mutating(
+	url, expected
+):
+	argv = ["tool", url]
+	original = argv.copy()
+
+	assert redact_argv(argv) == ["tool", expected]
+	assert argv == original
+
+
 @pytest.mark.parametrize(
 	("argv", "expected"),
 	[
@@ -362,6 +411,37 @@ def test_run_checked_redacts_console_log_and_failure(tmp_path, caplog, capsys):
 	assert "VALUE_TO_HIDE" not in rendered
 	assert "<redacted>" in rendered
 	assert failure.value.returncode == 7
+
+
+def test_run_checked_hides_marker_in_ambiguous_encoded_query(
+	tmp_path, caplog, capsys
+):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "ENCODED_QUERY_LOG_MARKER"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(5)",
+		f"https://example.invalid/repo?view=x%26access_token%3D{marker}",
+	]
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.returncode == 5
 
 
 def test_exec_cmd_compat_accepts_argv_and_preserves_env_mapping(tmp_path, monkeypatch):

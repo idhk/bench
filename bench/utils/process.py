@@ -50,6 +50,7 @@ class ProcessExecutionError(subprocess.CalledProcessError):
 			output=result.stdout,
 			stderr=result.stderr,
 		)
+		self.args = (result.returncode, safe_argv)
 
 
 def _is_sensitive_name(name: str) -> bool:
@@ -60,25 +61,28 @@ def _is_sensitive_name(name: str) -> bool:
 	)
 
 
-def _redact_fragment(fragment: str) -> str:
-	if not fragment:
-		return fragment
-	decoded = unquote_plus(fragment)
-	if "=" not in fragment:
-		return REDACTED if "=" in decoded else fragment
-	if decoded.count("&") != fragment.count("&") or decoded.count("=") != fragment.count("="):
+def _redact_query_like(value: str) -> str:
+	if not value:
+		return value
+	decoded = unquote_plus(value)
+	if "=" not in value:
+		return REDACTED if "=" in decoded else value
+	if (
+		decoded.count("&") != value.count("&")
+		or decoded.count("=") != value.count("=")
+	):
 		return REDACTED
 
 	redacted_parts = []
-	for part in fragment.split("&"):
+	for part in value.split("&"):
 		if "=" not in part:
 			return REDACTED
-		key, value = part.split("=", 1)
+		key, part_value = part.split("=", 1)
 		if not key:
 			return REDACTED
 		if _is_sensitive_name(unquote_plus(key)):
-			value = REDACTED
-		redacted_parts.append(f"{key}={value}")
+			part_value = REDACTED
+		redacted_parts.append(f"{key}={part_value}")
 	return "&".join(redacted_parts)
 
 
@@ -97,17 +101,14 @@ def _redact_url(value: str) -> str:
 		_netloc_userinfo, host = netloc.rsplit("@", 1)
 		netloc = f"{REDACTED}@{host}"
 
-	query_parts = []
-	for query_part in parts.query.split("&"):
-		if "=" in query_part:
-			key, value = query_part.split("=", 1)
-			if _is_sensitive_name(unquote_plus(key)):
-				value = REDACTED
-			query_part = f"{key}={value}"
-		query_parts.append(query_part)
-
 	return urlunsplit(
-		(parts.scheme, netloc, parts.path, "&".join(query_parts), _redact_fragment(parts.fragment))
+		(
+			parts.scheme,
+			netloc,
+			parts.path,
+			_redact_query_like(parts.query),
+			_redact_query_like(parts.fragment),
+		)
 	)
 
 
