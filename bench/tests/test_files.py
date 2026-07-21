@@ -328,3 +328,30 @@ def test_bench_file_lock_rejects_symlink_inode(tmp_path):
 
 	assert lock_path.is_symlink()
 	assert referent.exists()
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_bench_file_lock_rejects_non_finite_timeout_before_path_work(tmp_path, timeout):
+	test_root = tmp_path.resolve(strict=True)
+	missing_bench = test_root / "missing-bench"
+	_assert_contained(test_root, missing_bench)
+
+	with pytest.raises(ValueError, match="finite"):
+		BenchFileLock(missing_bench, ".state.lock", timeout=timeout)
+
+	assert not missing_bench.exists()
+
+
+@pytest.mark.parametrize(
+	("timeout", "error_type"),
+	[(True, TypeError), ("1", TypeError), (-0.1, ValueError)],
+)
+def test_bench_file_lock_preserves_timeout_type_and_negative_contract(
+	tmp_path, timeout, error_type
+):
+	test_root = tmp_path.resolve(strict=True)
+	missing_bench = test_root / "missing-bench"
+	_assert_contained(test_root, missing_bench)
+
+	with pytest.raises(error_type):
+		BenchFileLock(missing_bench, ".state.lock", timeout=timeout)

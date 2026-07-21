@@ -1,6 +1,7 @@
 """Durable single-file publication and per-Bench file locking."""
 
 import errno
+import math
 import os
 import stat
 import tempfile
@@ -155,6 +156,9 @@ class BenchFileLock:
 			raise ValueError("lock name must be one path component")
 		if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
 			raise TypeError("timeout must be a number")
+		timeout = float(timeout)
+		if not math.isfinite(timeout):
+			raise ValueError("timeout must be finite")
 		if timeout < 0:
 			raise ValueError("timeout must not be negative")
 
@@ -176,7 +180,7 @@ class BenchFileLock:
 			)
 
 		self.lock_path = self.sites_path / name
-		self.timeout = float(timeout)
+		self.timeout = timeout
 		self._file_descriptor: int | None = None
 
 	@property
