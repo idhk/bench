@@ -34,6 +34,7 @@ from bench.utils.bench import (
 )
 from bench.utils.render import job, step
 from bench.utils.app import get_app_name, get_current_version
+from bench.utils.paths import SafePath
 from bench.utils.process import run_checked
 from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 from bench.app import is_git_repo
@@ -62,6 +63,11 @@ class Bench(Base, Validator):
 	def __init__(self, path):
 		self.name = path
 		self.cwd = os.path.abspath(path)
+		self._root_argument = (
+			os.fspath(path)
+			if os.path.isabs(path)
+			else os.path.join(os.getcwd(), os.fspath(path))
+		)
 		self.exists = is_bench_directory(self.name)
 
 		self.setup = BenchSetup(self)
@@ -95,11 +101,34 @@ class Bench(Base, Validator):
 
 	@property
 	def sites(self) -> List:
+		return self._discover_sites(self._safe_root())
+
+	def _safe_root(self) -> SafePath:
+		return SafePath.root_argument(self._root_argument)
+
+	def _discover_sites(self, root: SafePath) -> List:
+		root.revalidate()
+		sites = SafePath.child_component(root, "sites")
+		sites.revalidate()
 		return [
 			path
-			for path in os.listdir(os.path.join(self.name, "sites"))
-			if os.path.exists(os.path.join("sites", path, "site_config.json"))
+			for path in os.listdir(sites.path)
+			if os.path.exists(sites.path / path / "site_config.json")
 		]
+
+	def _validated_empty_drop_root(self) -> SafePath:
+		root = self._safe_root()
+		self._assert_drop_signature(root)
+		if self._discover_sites(root):
+			raise ValidationError("Cannot remove non-empty bench directory")
+		root.revalidate()
+		return root
+
+	@staticmethod
+	def _assert_drop_signature(root: SafePath) -> None:
+		root.revalidate()
+		if not is_bench_directory(root.path):
+			raise ValidationError("Bench directory changed before removal")
 
 	@property
 	def conf(self):
@@ -113,8 +142,9 @@ class Bench(Base, Validator):
 		self.setup.backups()
 
 	def drop(self):
-		self.teardown.backups()
-		self.teardown.dirs()
+		root = self._validated_empty_drop_root()
+		self.teardown.backups(root)
+		self.teardown.dirs(root)
 
 	def install(self, app, branch=None):
 		from bench.app import App
@@ -553,8 +583,15 @@ class BenchTearDown:
 	def __init__(self, bench):
 		self.bench = bench
 
-	def backups(self):
-		remove_backups_crontab(self.bench.name)
+	def backups(self, root: SafePath = None):
+		root = root or self.bench._safe_root()
+		root.revalidate()
+		remove_backups_crontab(os.fspath(root.path))
 
-	def dirs(self):
-		shutil.rmtree(self.bench.name)
+	def dirs(self, root: SafePath = None):
+		root = root or self.bench._validated_empty_drop_root()
+		self.bench._assert_drop_signature(root)
+		if self.bench._discover_sites(root):
+			raise ValidationError("Cannot remove non-empty bench directory")
+		root.revalidate()
+		root.remove_tree()
