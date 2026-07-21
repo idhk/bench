@@ -814,13 +814,26 @@ def create_site(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        logging.info("New site creation completed")
-    except Exception as error:
-        failure = _format_process_failure(
-            "Bench site creation failed", command, error
+    except subprocess.CalledProcessError as error:
+        returncode = (
+            error.returncode
+            if type(error.returncode) is int and error.returncode != 0
+            else 1
         )
-        logging.error("%s", failure)
-        cprint(failure)
+    except OSError:
+        returncode = 1
+    else:
+        logging.info("New site creation completed")
+        return None
+
+    failure = _format_process_failure(
+        "Bench site creation failed",
+        command,
+        subprocess.CalledProcessError(returncode, []),
+    )
+    logging.error("%s", failure)
+    cprint(failure)
+    raise SystemExit(returncode) from None
 
 
 def migrate_site(project: str):

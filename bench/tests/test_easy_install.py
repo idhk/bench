@@ -83,13 +83,14 @@ def test_create_site_failure_redacts_log_terminal_and_preserves_execution_argv(
 		"site.example",
 	]
 
-	result = easy_install_module.create_site(
-		"site.example",
-		"project-name",
-		db_marker,
-		admin_marker,
-		["erpnext"],
-	)
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			db_marker,
+			admin_marker,
+			["erpnext"],
+		)
 
 	terminal = capsys.readouterr().out
 	log_text = (tmp_path / "easy-install.log").read_text()
@@ -104,9 +105,15 @@ def test_create_site_failure_redacts_log_terminal_and_preserves_execution_argv(
 			},
 		)
 	]
-	assert result is None
+	safe_exit = raised.value
+	safe_exit_text = f"{safe_exit!s}\n{safe_exit!r}\n{safe_exit.args!r}"
+	assert safe_exit.code == 17
+	assert safe_exit.args == (17,)
+	assert safe_exit.__cause__ is None
+	assert safe_exit.__context__ is None
 	for marker in (db_marker, admin_marker, stdout_marker, stderr_marker):
 		assert marker not in rendered
+		assert marker not in safe_exit_text
 	assert rendered.count("<redacted>") >= 4
 	assert "exit status 17" in terminal
 	assert "exit status 17" in log_text
@@ -133,18 +140,21 @@ def test_create_site_failure_redacts_raw_and_encoded_semicolon_urls(
 
 	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
 
-	result = easy_install_module.create_site(
-		"site.example",
-		"project-name",
-		"DB_VALUE_MARKER",
-		"ADMIN_VALUE_MARKER",
-		urls,
-	)
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+			urls,
+		)
 
 	terminal = capsys.readouterr().out
 	log_text = (tmp_path / "easy-install.log").read_text()
 	rendered = terminal + log_text
-	assert result is None
+	assert raised.value.code == 19
+	assert raised.value.__cause__ is None
+	assert raised.value.__context__ is None
 	assert [executed[0][0][index] for index in (12, 14, 16, 18)] == urls
 	assert executed[0][1] == {
 		"check": True,
@@ -190,18 +200,21 @@ def test_create_site_failure_redacts_prefixed_url_tokens(
 
 	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
 
-	result = easy_install_module.create_site(
-		"site.example",
-		"project-name",
-		"DB_VALUE_MARKER",
-		"ADMIN_VALUE_MARKER",
-		urls,
-	)
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+			urls,
+		)
 
 	terminal = capsys.readouterr().out
 	log_text = (tmp_path / "easy-install.log").read_text()
 	rendered = terminal + log_text
-	assert result is None
+	assert raised.value.code == 29
+	assert raised.value.__cause__ is None
+	assert raised.value.__context__ is None
 	assert [executed[0][index] for index in (12, 14, 16, 18, 20)] == urls
 	for marker in (
 		"SPACE_AUTH_MARKER",
@@ -226,7 +239,7 @@ def test_create_site_failure_redacts_prefixed_url_tokens(
 def test_create_site_failure_never_renders_arbitrary_exception_or_chain(
 	easy_install_module, tmp_path, monkeypatch, capsys
 ):
-	class RenderingFailure(RuntimeError):
+	class RenderingFailure(OSError):
 		def __str__(self):
 			return "EXCEPTION_STRING_MARKER"
 
@@ -241,17 +254,23 @@ def test_create_site_failure_never_renders_arbitrary_exception_or_chain(
 
 	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
 
-	result = easy_install_module.create_site(
-		"site.example",
-		"project-name",
-		"DB_VALUE_MARKER",
-		"ADMIN_VALUE_MARKER",
-	)
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+		)
 
 	terminal = capsys.readouterr().out
 	log_text = (tmp_path / "easy-install.log").read_text()
 	rendered = terminal + log_text
-	assert result is None
+	safe_exit = raised.value
+	safe_exit_text = f"{safe_exit!s}\n{safe_exit!r}\n{safe_exit.args!r}"
+	assert safe_exit.code == 1
+	assert safe_exit.args == (1,)
+	assert safe_exit.__cause__ is None
+	assert safe_exit.__context__ is None
 	for marker in (
 		"DB_VALUE_MARKER",
 		"ADMIN_VALUE_MARKER",
@@ -260,9 +279,65 @@ def test_create_site_failure_never_renders_arbitrary_exception_or_chain(
 		"EXCEPTION_CAUSE_MARKER",
 	):
 		assert marker not in rendered
+		assert marker not in safe_exit_text
 	assert "<redacted>" in terminal
 	assert "<redacted>" in log_text
+	assert "exit status 1" in terminal
+	assert "exit status 1" in log_text
 	assert "Traceback" not in rendered
+
+
+@pytest.mark.parametrize(
+	"returncode",
+	[0, True, False, None, "INVALID_RETURN_CODE_MARKER"],
+)
+def test_create_site_normalizes_invalid_child_returncodes(
+	easy_install_module, tmp_path, monkeypatch, capsys, returncode
+):
+	def fail(argv, **_kwargs):
+		raise subprocess.CalledProcessError(returncode, argv)
+
+	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
+
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+		)
+
+	terminal = capsys.readouterr().out
+	log_text = (tmp_path / "easy-install.log").read_text()
+	rendered = terminal + log_text
+	assert raised.value.code == 1
+	assert raised.value.args == (1,)
+	assert raised.value.__cause__ is None
+	assert raised.value.__context__ is None
+	assert "exit status 1" in terminal
+	assert "exit status 1" in log_text
+	assert "INVALID_RETURN_CODE_MARKER" not in rendered
+
+
+def test_create_site_does_not_catch_unexpected_programming_errors(
+	easy_install_module, monkeypatch
+):
+	error = RuntimeError("unexpected programming error")
+
+	def fail(*_args, **_kwargs):
+		raise error
+
+	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
+
+	with pytest.raises(RuntimeError) as raised:
+		easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+		)
+
+	assert raised.value is error
 
 
 @pytest.mark.parametrize("exit_status", [0, 23])
@@ -290,17 +365,25 @@ def test_create_site_discards_real_child_output_on_success_and_failure(
 
 	monkeypatch.setattr(easy_install_module.subprocess, "run", run_child)
 
-	result = easy_install_module.create_site(
-		"site.example",
-		"project-name",
-		"DB_VALUE_MARKER",
-		"ADMIN_VALUE_MARKER",
-	)
+	if exit_status:
+		with pytest.raises(SystemExit) as raised:
+			easy_install_module.create_site(
+				"site.example",
+				"project-name",
+				"DB_VALUE_MARKER",
+				"ADMIN_VALUE_MARKER",
+			)
+	else:
+		result = easy_install_module.create_site(
+			"site.example",
+			"project-name",
+			"DB_VALUE_MARKER",
+			"ADMIN_VALUE_MARKER",
+		)
 
 	captured = capfd.readouterr()
 	log_text = (tmp_path / "easy-install.log").read_text()
 	rendered = captured.out + captured.err + log_text
-	assert result is None
 	for marker in (
 		stdout_marker,
 		stderr_marker,
@@ -316,13 +399,87 @@ def test_create_site_discards_real_child_output_on_success_and_failure(
 		}
 	]
 	if exit_status:
+		assert raised.value.code == 23
+		assert raised.value.args == (23,)
+		assert raised.value.__cause__ is None
+		assert raised.value.__context__ is None
 		assert "exit status 23" in captured.out
 		assert "exit status 23" in log_text
 		assert "<redacted>" in captured.out
 		assert "<redacted>" in log_text
 	else:
+		assert result is None
 		assert "New site creation completed" in log_text
 		assert "Bench site creation failed" not in rendered
+
+
+def test_setup_prod_stops_on_create_site_failure_without_disclosing_secrets(
+	easy_install_module, tmp_path, monkeypatch, capsys
+):
+	db_marker = "SETUP_DB_VALUE_MARKER"
+	admin_marker = "SETUP_ADMIN_VALUE_MARKER"
+	stdout_marker = "SETUP_CHILD_STDOUT_MARKER"
+	stderr_marker = "SETUP_CHILD_STDERR_MARKER"
+	first_site = "first.example"
+	later_site = "later.example"
+	started = []
+	executed = []
+
+	def start_prod(**kwargs):
+		started.append(kwargs)
+		return db_marker, admin_marker
+
+	def fail(argv, **kwargs):
+		executed.append((argv.copy(), kwargs.copy()))
+		raise subprocess.CalledProcessError(
+			31,
+			argv,
+			output=stdout_marker,
+			stderr=stderr_marker,
+		)
+
+	monkeypatch.setattr(easy_install_module, "start_prod", start_prod)
+	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
+
+	with pytest.raises(SystemExit) as raised:
+		easy_install_module.setup_prod(
+			project="project-name",
+			sites=[first_site, later_site],
+			email="operator@example.invalid",
+			cronstring="0 2 * * *",
+			apps=["erpnext"],
+		)
+
+	terminal = capsys.readouterr().out
+	log_text = (tmp_path / "easy-install.log").read_text()
+	rendered = terminal + log_text
+	safe_exit = raised.value
+	safe_exit_text = f"{safe_exit!s}\n{safe_exit!r}\n{safe_exit.args!r}"
+	assert safe_exit.code == 31
+	assert safe_exit.args == (31,)
+	assert safe_exit.__cause__ is None
+	assert safe_exit.__context__ is None
+	assert len(started) == 1
+	assert len(executed) == 1
+	assert first_site in executed[0][0]
+	assert later_site not in executed[0][0]
+	assert executed[0][1] == {
+		"check": True,
+		"stdout": subprocess.DEVNULL,
+		"stderr": subprocess.DEVNULL,
+	}
+	for marker in (db_marker, admin_marker, stdout_marker, stderr_marker):
+		assert marker not in rendered
+		assert marker not in safe_exit_text
+	assert first_site in terminal
+	assert later_site not in rendered
+	assert "MariaDB root password is" not in rendered
+	assert "Site administrator password is" not in rendered
+	assert "Passwords are stored in" not in rendered
+	assert "New site creation completed" not in rendered
+	assert "exit status 31" in terminal
+	assert "exit status 31" in log_text
+	assert "Traceback" not in rendered
 
 
 def test_easy_install_keeps_standalone_runtime_boundary():
