@@ -405,7 +405,10 @@ class AppMeta:
 		if self.is_url:
 			return self.git_url.original
 
-		if self.from_apps or self.on_disk:
+		if self.on_disk:
+			return self.mount_path
+
+		if self.from_apps:
 			return self.name
 
 		if self.use_ssh:

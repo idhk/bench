@@ -1,5 +1,6 @@
 import logging
 import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -135,6 +136,53 @@ def test_bound_app_get_uses_complete_argv_and_never_bench_run(
 	assert calls[0][1]["cwd"] == root / "apps"
 	assert calls[1][0] == ["ln", "-s", "--", str(source.resolve())]
 	assert calls[1][1]["cwd"] == root / "apps"
+
+
+@pytest.mark.parametrize("spelling", ["relative", "absolute", "file-url"])
+def test_local_clone_executes_with_construction_time_absolute_source(
+	tmp_path, monkeypatch, spelling
+):
+	root = _make_bench(tmp_path / "bench")
+	source = tmp_path / "local source"
+	source.mkdir()
+	subprocess.run(
+		["git", "init", "--quiet"], cwd=source, check=True, capture_output=True
+	)
+	monkeypatch.chdir(tmp_path)
+	name = {
+		"relative": source.name,
+		"absolute": str(source),
+		"file-url": source.as_uri(),
+	}[spelling]
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__(name, bench=bench)
+	real_run_checked = app_module.run_checked
+	calls = []
+
+	def record_and_run(argv, **kwargs):
+		calls.append((argv, kwargs))
+		return real_run_checked(argv, **kwargs)
+
+	monkeypatch.setattr(app_module, "run_checked", record_and_run)
+	decoy = tmp_path / "decoy cwd"
+	decoy.mkdir()
+	monkeypatch.chdir(decoy)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert source.resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app.get(token=token)
+
+	assert calls[0][0] == [
+		"git",
+		"clone",
+		"--origin",
+		"upstream",
+		"--",
+		str(source.resolve()),
+	]
+	assert calls[0][1]["cwd"] == root / "apps"
+	assert (root / "apps" / source.name / ".git").is_dir()
 
 
 @pytest.mark.parametrize("exit_code", [0, 19])

@@ -178,7 +178,7 @@ def test_local_repository_spellings_keep_mounted_semantics(
 	assert app.on_disk
 	assert app.mount_path == str(repository.resolve())
 	assert app.app_name == repository.name
-	assert app.url == name
+	assert app.url == str(repository.resolve())
 
 
 @pytest.mark.parametrize("remote_spelling", ["file-url", "absolute", "relative"])
