@@ -109,21 +109,31 @@ def test_app_remove_canonicalizes_supported_bench_spellings(
 	assert not active.exists()
 
 
-def test_app_remove_unlinks_leaf_symlink_without_following_target(tmp_path):
+def test_app_remove_unlinks_leaf_symlink_without_following_target(
+	tmp_path, monkeypatch
+):
 	root = _make_bench(tmp_path / "bench")
+	legacy_cwd = _make_bench(tmp_path / "legacy cwd")
+	legacy_app = legacy_cwd / "apps" / "demo"
+	legacy_app.mkdir()
+	legacy_sentinel = legacy_app / "sentinel"
+	legacy_sentinel.write_text("legacy", encoding="utf-8")
 	referent = tmp_path / "external app"
 	referent.mkdir()
 	(referent / "sentinel").write_text("preserve", encoding="utf-8")
 	(root / "apps" / "demo").symlink_to(referent, target_is_directory=True)
 	bench = Bench.__wrapped__(str(root))
 	app = _bound_app(bench)
+	monkeypatch.chdir(legacy_cwd)
 	_assert_tmp_target(tmp_path, root / "apps" / "demo")
+	_assert_tmp_target(tmp_path, legacy_app)
 
 	with bench.apps.mutation() as token:
 		app.remove(no_backup=True, token=token)
 
 	assert not (root / "apps" / "demo").exists()
 	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
+	assert legacy_sentinel.read_text(encoding="utf-8") == "legacy"
 
 
 @pytest.mark.parametrize(

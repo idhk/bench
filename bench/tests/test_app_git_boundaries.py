@@ -8,6 +8,7 @@ import bench.app as app_module
 import bench.utils.app as app_utils
 from bench.app import App
 from bench.bench import Bench
+from bench.exceptions import CommandFailedError
 
 
 def _make_bench(root):
@@ -48,6 +49,7 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatc
 	monkeypatch.setattr(app_utils, "run_checked", fake_run_checked, raising=False)
 	monkeypatch.setattr(Bench.__wrapped__, "run", legacy_sink)
 	monkeypatch.setattr(app_utils.subprocess, "run", legacy_sink)
+	monkeypatch.setattr(app_utils.subprocess, "call", legacy_sink)
 	monkeypatch.setattr(app_utils.subprocess, "check_output", legacy_sink)
 
 	assert (
@@ -146,6 +148,7 @@ def test_git_clone_child_output_and_trace_environment_are_suppressed(
 	fake_git = fake_bin / "git"
 	fake_git.write_text(
 		"#!/bin/sh\n"
+		'printf "%s" "$FAKE_GIT_EXIT" > "$FAKE_GIT_STARTED"\n'
 		'printf "%s\\n" "$*"\n'
 		'printf "%s %s\\n" "$GIT_TRACE2_EVENT" "$*" >&2\n'
 		'exit "$FAKE_GIT_EXIT"\n',
@@ -154,6 +157,8 @@ def test_git_clone_child_output_and_trace_environment_are_suppressed(
 	fake_git.chmod(0o755)
 	monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
 	monkeypatch.setenv("FAKE_GIT_EXIT", str(exit_code))
+	started = tmp_path / f"fake-git-started-{exit_code}"
+	monkeypatch.setenv("FAKE_GIT_STARTED", str(started))
 	monkeypatch.setenv("GIT_TRACE", "1")
 	monkeypatch.setenv("GIT_TRACE_CURL", "1")
 	monkeypatch.setenv("GIT_CURL_VERBOSE", "1")
@@ -169,7 +174,7 @@ def test_git_clone_child_output_and_trace_environment_are_suppressed(
 
 	with bench.apps.mutation() as token:
 		if exit_code:
-			with pytest.raises(Exception) as error:
+			with pytest.raises(CommandFailedError, match="exit status 19") as error:
 				app.get(token=token)
 			assert secret not in str(error.value)
 		else:
@@ -177,6 +182,7 @@ def test_git_clone_child_output_and_trace_environment_are_suppressed(
 
 	captured = capsys.readouterr()
 	rendered = captured.out + captured.err + caplog.text
+	assert started.read_text(encoding="utf-8") == str(exit_code)
 	assert secret not in rendered
 
 
@@ -198,6 +204,13 @@ def test_install_resolved_deps_uses_argv_for_git_metadata(
 			validate_mutation_token=lambda **kwargs: kwargs["token"] is token,
 		)
 	)
+
+	def legacy_sink(*_args, **_kwargs):
+		pytest.fail("legacy string process sink used")
+
+	bench.run = legacy_sink
+	monkeypatch.setattr(Bench.__wrapped__, "run", legacy_sink)
+	monkeypatch.setattr(app_module.subprocess, "check_output", legacy_sink)
 	resolved_app = SimpleNamespace(
 		tag=None,
 		name="demo",
