@@ -1,10 +1,17 @@
 import os
+from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from bench.commands.make import init as init_command
+from bench.commands.make import (
+    _AmbiguousInitLockError,
+    _InitTargetLock,
+    _InitTargetLockTimeout,
+    _UnsafeInitLockError,
+    init as init_command,
+)
 from bench.utils.paths import SafePath, SymlinkPathError
 
 
@@ -77,6 +84,187 @@ def _invoke_with_system_exit(
 def _assert_note_or_output(failure, result, text):
     notes = getattr(failure, "__notes__", ())
     assert any(text in note for note in notes) or text in result.output
+
+
+def _run_locked_init_process(
+    role,
+    test_root,
+    target,
+    started,
+    entered,
+    release_first,
+    results,
+):
+    import bench.utils.system as system_utils
+
+    test_root = Path(test_root)
+    target = Path(target)
+
+    def controlled_init(actual_target, **_kwargs):
+        actual_target = Path(actual_target)
+        if role == "first":
+            _write_text(test_root, actual_target / "first-partial.txt", "partial")
+            entered.set()
+            if not release_first.wait(10):
+                raise RuntimeError("test coordination timed out")
+            raise RuntimeError("controlled first initialization failure")
+
+        entered.set()
+        _write_text(test_root, actual_target / "second-sentinel.txt", "keep")
+
+    system_utils.init = controlled_init
+    started.set()
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input="y\n",
+    )
+    results.put((role, result.exit_code, type(result.exception).__name__))
+
+
+def test_init_target_lock_uses_persistent_digest_inode(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "digest-target-name"
+    _assert_test_owned(test_root, target, strict=False)
+    first_lock = _InitTargetLock(target)
+    _assert_test_owned(test_root, first_lock.lock_path, strict=False)
+
+    assert target.name not in first_lock.lock_path.name
+    with first_lock:
+        first_metadata = first_lock.lock_path.stat()
+
+    assert first_lock.lock_path.is_file()
+    second_lock = _InitTargetLock(target)
+    assert second_lock.lock_path == first_lock.lock_path
+    with second_lock:
+        second_metadata = second_lock.lock_path.stat()
+
+    assert (first_metadata.st_dev, first_metadata.st_ino) == (
+        second_metadata.st_dev,
+        second_metadata.st_ino,
+    )
+
+
+def test_init_target_lock_times_out_without_entering_target(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "contended-target"
+    _assert_test_owned(test_root, target, strict=False)
+    owner = _InitTargetLock(target)
+    contender = _InitTargetLock(target, timeout=0)
+
+    with owner:
+        with pytest.raises(_InitTargetLockTimeout):
+            contender.acquire()
+
+    assert not target.exists()
+
+
+def test_init_target_lock_rejects_nonregular_leaf(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "unsafe-lock-target"
+    probe = _InitTargetLock(target)
+    _mkdir(test_root, probe.lock_path)
+
+    with pytest.raises(_UnsafeInitLockError, match="regular file"):
+        _InitTargetLock(target)
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="symlink creation is not portable on Windows"
+)
+def test_init_target_lock_rejects_symlink_leaf(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "symlink-lock-target"
+    probe = _InitTargetLock(target)
+    referent = test_root / "lock-referent"
+    _write_text(test_root, referent, "not a lock")
+    _assert_test_owned(test_root, probe.lock_path, strict=False)
+    probe.lock_path.symlink_to(referent)
+
+    with pytest.raises(_UnsafeInitLockError, match="regular file"):
+        _InitTargetLock(target)
+
+
+def test_init_target_lock_rejects_multiple_persistent_inodes(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    outer_parent = test_root / "outer-parent"
+    inner_parent = outer_parent / "inner-parent"
+    target = inner_parent / "bench"
+    _assert_test_owned(test_root, target, strict=False)
+    outer_lock = _InitTargetLock(target)
+    with outer_lock:
+        pass
+    _mkdir(test_root, outer_parent)
+    _mkdir(test_root, inner_parent)
+    inner_lock_path = inner_parent / outer_lock.lock_name
+    _write_text(test_root, inner_lock_path, "ambiguous")
+
+    with pytest.raises(_AmbiguousInitLockError, match="multiple persistent"):
+        _InitTargetLock(target)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process locking test")
+def test_concurrent_init_serializes_creation_and_rollback(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "shared-target"
+    sentinel = target / "second-sentinel.txt"
+    _assert_test_owned(test_root, target, strict=False)
+    context = get_context("fork")
+    first_started = context.Event()
+    first_entered = context.Event()
+    second_started = context.Event()
+    second_entered = context.Event()
+    release_first = context.Event()
+    results = context.Queue()
+    first = context.Process(
+        target=_run_locked_init_process,
+        args=(
+            "first",
+            test_root,
+            target,
+            first_started,
+            first_entered,
+            release_first,
+            results,
+        ),
+    )
+    second = context.Process(
+        target=_run_locked_init_process,
+        args=(
+            "second",
+            test_root,
+            target,
+            second_started,
+            second_entered,
+            release_first,
+            results,
+        ),
+    )
+
+    try:
+        first.start()
+        assert first_started.wait(5)
+        assert first_entered.wait(5)
+        second.start()
+        assert second_started.wait(5)
+        assert not second_entered.wait(0.4)
+        release_first.set()
+        assert second_entered.wait(10)
+        first.join(10)
+        second.join(10)
+        assert not first.is_alive()
+        assert not second.is_alive()
+    finally:
+        release_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+
+    outcomes = {results.get(timeout=2) for _index in range(2)}
+    assert ("first", 1, "RuntimeError") in outcomes
+    assert ("second", 0, "NoneType") in outcomes
+    assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
 def test_init_rollback_preserves_preexisting_files_and_original_failure(
@@ -157,7 +345,7 @@ def test_new_nested_root_rollback_removes_owned_parent_directories(
     assert result.exception is failure
     assert not target.exists()
     assert not first_parent.exists()
-    assert "Removed 2 newly created parent directories" in result.output
+    assert "Removed 3 entries created by this init" in result.output
 
 
 def test_nonzero_system_exit_rolls_back_new_root_and_preserves_exit_code(
@@ -170,9 +358,7 @@ def test_nonzero_system_exit_rolls_back_new_root_and_preserves_exit_code(
     def failing_init(actual_target):
         _write_text(test_root, partial, "partial")
 
-    failure, result = _invoke_with_system_exit(
-        monkeypatch, target, failing_init, 167
-    )
+    failure, result = _invoke_with_system_exit(monkeypatch, target, failing_init, 167)
 
     assert result.exit_code == 167
     assert result.exception is failure
@@ -191,9 +377,7 @@ def test_nonzero_system_exit_preserves_preexisting_root(tmp_path, monkeypatch):
     def failing_init(_actual_target):
         _write_text(test_root, created, "partial")
 
-    failure, result = _invoke_with_system_exit(
-        monkeypatch, target, failing_init, 167
-    )
+    failure, result = _invoke_with_system_exit(monkeypatch, target, failing_init, 167)
 
     assert result.exit_code == 167
     assert result.exception is failure
@@ -213,15 +397,80 @@ def test_success_system_exit_is_normalized_to_failure_after_partial_init(
     def failing_init(_actual_target):
         _write_text(test_root, partial, "partial")
 
-    failure, result = _invoke_with_system_exit(
-        monkeypatch, target, failing_init, code
-    )
+    failure, result = _invoke_with_system_exit(monkeypatch, target, failing_init, code)
 
     assert result.exit_code == 1
     assert result.exception is failure
     assert failure.code == 1
     assert not target.exists()
     _assert_note_or_output(failure, result, "normalized to exit code 1")
+
+
+def test_setup_failure_rolls_back_owned_empty_parent(tmp_path, monkeypatch):
+    test_root = tmp_path.resolve(strict=True)
+    first_parent = test_root / "first-parent"
+    failing_parent = first_parent / "failing-parent"
+    target = failing_parent / "bench"
+    _assert_test_owned(test_root, target, strict=False)
+    original_mkdir = os.mkdir
+    failure = OSError("controlled parent setup failure")
+
+    def controlled_mkdir(path, *args, **kwargs):
+        if Path(path) == failing_parent:
+            raise failure
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", controlled_mkdir)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "bench.utils.system.init",
+        lambda *_args, **_kwargs: pytest.fail("system init must not run"),
+    )
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input="y\n",
+    )
+
+    assert result.exit_code != 0
+    assert result.exception is failure
+    assert not first_parent.exists()
+    assert "Removed 1 entry" in result.output
+
+
+def test_setup_failure_preserves_unknown_parent_content(tmp_path, monkeypatch):
+    test_root = tmp_path.resolve(strict=True)
+    first_parent = test_root / "first-parent-with-unknown"
+    failing_parent = first_parent / "failing-parent"
+    target = failing_parent / "bench"
+    unknown = first_parent / "unknown.txt"
+    _assert_test_owned(test_root, target, strict=False)
+    original_mkdir = os.mkdir
+    failure = OSError("controlled parent setup failure")
+
+    def controlled_mkdir(path, *args, **kwargs):
+        if Path(path) == failing_parent:
+            _write_text(test_root, unknown, "preserve")
+            raise failure
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", controlled_mkdir)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "bench.utils.system.init",
+        lambda *_args, **_kwargs: pytest.fail("system init must not run"),
+    )
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input="y\n",
+    )
+
+    assert result.exit_code != 0
+    assert result.exception is failure
+    assert unknown.read_text(encoding="utf-8") == "preserve"
+    assert "Rollback incomplete" in result.output
+    _assert_note_or_output(failure, result, "Rollback incomplete")
 
 
 def test_declined_rollback_preserves_partial_state_and_original_failure(
@@ -260,9 +509,7 @@ def test_confirmation_failure_preserves_partial_state_and_original_failure(
             _mkdir(test_root, actual_target)
         _write_text(test_root, partial, "partial")
 
-    failure, result = _invoke_with_failure(
-        monkeypatch, target, failing_init, answer=""
-    )
+    failure, result = _invoke_with_failure(monkeypatch, target, failing_init, answer="")
 
     assert target.is_dir()
     assert partial.read_text(encoding="utf-8") == "partial"
