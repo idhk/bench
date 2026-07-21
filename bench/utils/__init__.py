@@ -101,14 +101,19 @@ def is_valid_frappe_branch(frappe_path: str, frappe_branch: str):
 	g = Git()
 
 	if frappe_branch:
+		remote_failed = False
 		try:
 			res = g.ls_remote("--heads", "--tags", frappe_path, frappe_branch)
-			if not res:
-				raise InvalidRemoteException(
-					f"Invalid branch or tag: {frappe_branch} for the remote {frappe_path}"
-				)
-		except GitCommandError as e:
-			raise InvalidRemoteException(f"Invalid frappe path: {frappe_path}") from e
+		except GitCommandError:
+			remote_failed = True
+		if remote_failed:
+			raise InvalidRemoteException(
+				"Unable to validate the Frappe Git remote"
+			)
+		if not res:
+			raise InvalidRemoteException(
+				"Requested Frappe branch or tag was not found"
+			)
 
 
 def log(message, level=0, no_log=False, stderr=False):

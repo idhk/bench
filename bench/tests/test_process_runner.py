@@ -9,10 +9,11 @@ import pytest
 
 import bench
 from bench import PROJECT_NAME
-from bench.exceptions import CommandFailedError
-from bench.utils import exec_cmd, get_cmd_output, run_playbook
+from bench.exceptions import CommandFailedError, InvalidRemoteException
+from bench.utils import exec_cmd, get_cmd_output, is_valid_frappe_branch, run_playbook
 from bench.utils.process import (
 	ProcessExecutionError,
+	format_safe_exception,
 	redact_argv,
 	run_checked,
 	run_process,
@@ -126,6 +127,164 @@ def test_redact_argv_handles_known_positional_password_commands(argv, expected):
 
 	assert redact_argv(argv) == expected
 	assert argv == original
+
+
+def test_redact_argv_handles_repeated_set_common_config_pairs():
+	argv = [
+		"bench",
+		"config",
+		"set-common-config",
+		"--config",
+		"developer_mode",
+		"1",
+		"-c",
+		"db_password",
+		"VALUE_TO_HIDE",
+		"--config",
+		"api_token",
+		"SECOND_VALUE_TO_HIDE",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"bench",
+		"config",
+		"set-common-config",
+		"--config",
+		"developer_mode",
+		"1",
+		"-c",
+		"db_password",
+		"<redacted>",
+		"--config",
+		"api_token",
+		"<redacted>",
+	]
+	assert argv == original
+
+
+def test_redact_argv_does_not_treat_unrelated_short_c_as_secret():
+	argv = ["python", "-c", "db_password", "VISIBLE_VALUE"]
+
+	assert redact_argv(argv) == argv
+
+
+def test_format_safe_exception_does_not_render_unknown_exception_text_or_chain():
+	marker = (
+		"UNKNOWN_MARKER https://account:password@example.invalid/repo"
+		"?token=query-secret\nforged-line"
+	)
+	try:
+		try:
+			raise ValueError("CAUSE_MARKER")
+		except ValueError as cause:
+			raise RuntimeError(marker) from cause
+	except RuntimeError as error:
+		rendered = format_safe_exception(error)
+
+	assert rendered == "RuntimeError"
+	assert "UNKNOWN_MARKER" not in rendered
+	assert "password" not in rendered
+	assert "query-secret" not in rendered
+	assert "CAUSE_MARKER" not in rendered
+	assert "\n" not in rendered
+
+
+def test_format_safe_exception_renders_only_safe_subprocess_metadata():
+	argv = [
+		"git",
+		"clone",
+		"https://account:URL_PASSWORD@example.invalid/org/repo.git"
+		"?token=QUERY_TOKEN",
+		"line-one\nline-two",
+	]
+	original = argv.copy()
+	error = subprocess.CalledProcessError(
+		23,
+		argv,
+		output="STDOUT_MARKER",
+		stderr="STDERR_MARKER",
+	)
+	error.__cause__ = RuntimeError("CAUSE_MARKER")
+
+	rendered = format_safe_exception(error)
+
+	assert rendered.startswith("CalledProcessError (exit status 23; argv=[")
+	assert "<redacted>" in rendered
+	assert "URL_PASSWORD" not in rendered
+	assert "QUERY_TOKEN" not in rendered
+	assert "STDOUT_MARKER" not in rendered
+	assert "STDERR_MARKER" not in rendered
+	assert "CAUSE_MARKER" not in rendered
+	assert "\n" not in rendered
+	assert r"\n" in rendered
+	assert argv == original
+
+
+def test_format_safe_exception_omits_raw_string_commands():
+	error = subprocess.CalledProcessError(
+		7,
+		"git clone https://account:RAW_SECRET@example.invalid/repo MARKER\n",
+		output="OUTPUT_MARKER",
+		stderr="ERROR_MARKER",
+	)
+
+	rendered = format_safe_exception(error)
+
+	assert rendered == "CalledProcessError (exit status 7)"
+	assert "RAW_SECRET" not in rendered
+	assert "MARKER" not in rendered
+	assert "\n" not in rendered
+
+
+def test_invalid_frappe_branch_error_does_not_echo_remote_or_branch(monkeypatch):
+	remote = (
+		"https://account:REMOTE_PASSWORD@example.invalid/frappe.git"
+		"?token=REMOTE_TOKEN"
+	)
+	branch = "BRANCH_MARKER"
+	monkeypatch.setattr("git.cmd.Git.ls_remote", lambda *_args, **_kwargs: "")
+	is_valid_frappe_branch.cache_clear()
+
+	with pytest.raises(InvalidRemoteException) as failure:
+		is_valid_frappe_branch(remote, branch)
+
+	assert str(failure.value) == "Requested Frappe branch or tag was not found"
+	assert "REMOTE_PASSWORD" not in str(failure.value)
+	assert "REMOTE_TOKEN" not in str(failure.value)
+	assert "BRANCH_MARKER" not in str(failure.value)
+	assert failure.value.__cause__ is None
+	assert failure.value.__context__ is None
+	is_valid_frappe_branch.cache_clear()
+
+
+def test_frappe_branch_transport_error_drops_git_error_chain(monkeypatch):
+	from git.exc import GitCommandError
+
+	remote = "https://account:REMOTE_PASSWORD@example.invalid/frappe.git"
+	branch = "BRANCH_MARKER"
+	git_failure = GitCommandError(
+		["git", "ls-remote", remote, branch],
+		128,
+		stderr="TRANSPORT_MARKER\nforged-line",
+	)
+
+	def fail_remote(*_args, **_kwargs):
+		raise git_failure
+
+	monkeypatch.setattr("git.cmd.Git.ls_remote", fail_remote)
+	is_valid_frappe_branch.cache_clear()
+
+	with pytest.raises(InvalidRemoteException) as failure:
+		is_valid_frappe_branch(remote, branch)
+
+	assert str(failure.value) == "Unable to validate the Frappe Git remote"
+	assert "REMOTE_PASSWORD" not in str(failure.value)
+	assert "BRANCH_MARKER" not in str(failure.value)
+	assert "TRANSPORT_MARKER" not in str(failure.value)
+	assert failure.value.__cause__ is None
+	assert failure.value.__context__ is None
+	is_valid_frappe_branch.cache_clear()
 
 
 def test_run_checked_redacts_console_log_and_failure(tmp_path, caplog, capsys):

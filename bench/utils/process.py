@@ -35,6 +35,8 @@ _KNOWN_POSITIONAL_SECRETS = {
 	"set-admin-password": (0,),
 	"set-password": (1,),
 }
+_CONFIG_PAIR_COMMAND = ("config", "set-common-config")
+_CONFIG_PAIR_OPTIONS = {"-c", "--config"}
 logger = logging.getLogger(PROJECT_NAME)
 
 
@@ -128,6 +130,21 @@ def _escape_control_characters(value: str) -> str:
 	return "".join(escape(character) for character in value)
 
 
+def _redact_config_pairs(original: list[str], redacted: list[str]) -> None:
+	for command_index in range(len(original) - 1):
+		if tuple(original[command_index : command_index + 2]) != _CONFIG_PAIR_COMMAND:
+			continue
+		index = command_index + 2
+		while index < len(original):
+			if original[index] in _CONFIG_PAIR_OPTIONS and index + 2 < len(original):
+				if _is_sensitive_name(original[index + 1]):
+					redacted[index + 2] = REDACTED
+				index += 3
+			else:
+				index += 1
+		return
+
+
 def redact_argv(argv: Sequence[str]) -> list[str]:
 	"""Return a display-only copy with unambiguous sensitive values hidden.
 
@@ -168,12 +185,37 @@ def redact_argv(argv: Sequence[str]) -> list[str]:
 			if secret_index < len(redacted):
 				redacted[secret_index] = REDACTED
 
+	_redact_config_pairs(original, redacted)
+
 	return [_escape_control_characters(token) for token in redacted]
 
 
 def format_argv(argv: Sequence[str]) -> str:
 	"""Format a redacted argv copy for human-readable output."""
 	return shlex.join(redact_argv(argv))
+
+
+def format_safe_exception(exception: BaseException) -> str:
+	"""Return safe diagnostic text without rendering exception-controlled text."""
+	if not isinstance(exception, BaseException):
+		raise TypeError("exception must derive from BaseException")
+	exception_type = _escape_control_characters(type(exception).__name__)
+	if not isinstance(exception, subprocess.CalledProcessError):
+		return exception_type
+
+	details = []
+	if type(exception.returncode) is int:
+		details.append(f"exit status {exception.returncode}")
+	if isinstance(exception.cmd, Sequence) and not isinstance(
+		exception.cmd, (str, bytes)
+	):
+		try:
+			safe_argv = redact_argv(exception.cmd)
+		except (TypeError, ValueError):
+			pass
+		else:
+			details.append(f"argv={safe_argv!r}")
+	return f"{exception_type} ({'; '.join(details)})" if details else exception_type
 
 
 def _argv_copy(argv: Sequence[str]) -> list[str]:
