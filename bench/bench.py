@@ -266,6 +266,11 @@ class BenchApps(MutableSequence):
 	):
 		if required == UNSET_ARG:
 			required = []
+		if app_name and app_name not in self.apps:
+			if app_name == "frappe":
+				self.apps.insert(0, app_name)
+			else:
+				self.apps.append(app_name)
 		if self.apps and self._states_missing:
 			# idx according to apps listed in apps.txt (backwards compatibility)
 			# Keeping frappe as the first app.
@@ -317,6 +322,15 @@ class BenchApps(MutableSequence):
 				"idx": len(self.states) + 1,
 				"version": version,
 			}
+
+		for idx, app in enumerate(self.apps, start=1):
+			if app not in self.states:
+				self.states[app] = {
+					"resolution": {"commit_hash": None, "branch": None},
+					"required": required,
+					"idx": idx,
+					"version": get_current_version(app, self.bench.name),
+				}
 
 		ordered_names = []
 		if "frappe" in self.states:

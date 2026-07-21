@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import inspect
 import json
@@ -206,6 +207,45 @@ def test_invalid_pending_generation_is_typed_corruption(tmp_path):
 	with pytest.raises(AppsStateCorruptError):
 		with AppsStateRepository(bench_root).mutation():
 			pass
+
+
+@pytest.mark.parametrize(
+	("apps_payload", "states_payload"),
+	[
+		("frappe\nalpha", '{"frappe": {}, "beta": {}}'),
+		("frappe\nalpha", '{"alpha": {}, "frappe": {}}'),
+		("frappe\nfrappe", '{"frappe": {}}'),
+	],
+)
+def test_checksum_valid_pending_requires_matching_unique_membership_and_order(
+	tmp_path, apps_payload, states_payload
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	record = {
+		"version": 1,
+		"generation": "valid-checksums-invalid-manifest",
+		"targets": {
+			"apps.txt": {
+				"payload": apps_payload,
+				"sha256": hashlib.sha256(apps_payload.encode()).hexdigest(),
+			},
+			"apps.json": {
+				"payload": states_payload,
+				"sha256": hashlib.sha256(states_payload.encode()).hexdigest(),
+			},
+		},
+	}
+	repository.pending_path.write_text(json.dumps(record), encoding="utf-8")
+
+	with pytest.raises(AppsStateCorruptError, match="membership|order|duplicate"):
+		with repository.mutation():
+			pass
+
+	assert not repository.apps_txt_path.exists()
+	assert not repository.states_path.exists()
+	assert repository.pending_path.exists()
 
 
 def test_mutation_token_is_bench_process_and_lease_bound(tmp_path):
@@ -477,6 +517,91 @@ def test_nested_publication_with_token_does_not_reacquire_lock(
 	assert repository.read_states() == {}
 
 
+def test_publication_rejects_duplicate_application_names_before_writing(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+
+	with repository.mutation() as token:
+		with pytest.raises(AppsStateInvariantError, match="duplicate"):
+			repository.publish(
+				["frappe", "frappe"],
+				{"frappe": {"idx": 1}},
+				token=token,
+			)
+
+	assert not repository.apps_txt_path.exists()
+	assert not repository.states_path.exists()
+	assert not repository.pending_path.exists()
+
+
+@pytest.mark.parametrize(
+	("apps", "states"),
+	[
+		(["frappe", "alpha"], {"frappe": {"idx": 1}}),
+		(["frappe"], {"frappe": {"idx": 1}, "alpha": {"idx": 2}}),
+	],
+)
+def test_publication_rejects_state_membership_mismatch_before_writing(
+	tmp_path, apps, states
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+
+	with repository.mutation() as token:
+		with pytest.raises(AppsStateInvariantError, match="same applications"):
+			repository.publish(apps, states, token=token)
+
+	assert not repository.apps_txt_path.exists()
+	assert not repository.states_path.exists()
+	assert not repository.pending_path.exists()
+
+
+def test_publication_serializes_states_in_application_order(tmp_path):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	states = {
+		"alpha": {"idx": 2},
+		"frappe": {"idx": 1},
+	}
+
+	with repository.mutation() as token:
+		repository.publish(["frappe", "alpha"], states, token=token)
+
+	published = json.loads(
+		repository.states_path.read_text(encoding="utf-8"),
+		object_pairs_hook=dict,
+	)
+	assert list(published) == ["frappe", "alpha"]
+	assert repository.apps_txt_path.read_text(encoding="utf-8") == "frappe\nalpha"
+
+
+def test_publication_snapshots_states_before_pending_io(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+	states = {"frappe": {"version": "snapshotted"}}
+	real_atomic_write = state_module.atomic_write_text
+
+	def mutate_input_before_pending_write(path, content, *, mode=None):
+		if Path(path) == repository.pending_path:
+			states["frappe"]["version"] = "mutated-later"
+		return real_atomic_write(path, content, mode=mode)
+
+	monkeypatch.setattr(
+		state_module,
+		"atomic_write_text",
+		mutate_input_before_pending_write,
+	)
+	with repository.mutation() as token:
+		repository.publish(["frappe"], states, token=token)
+
+	assert states == {"frappe": {"version": "mutated-later"}}
+	assert repository.read_states() == {"frappe": {"version": "snapshotted"}}
+
+
 def test_no_token_bench_update_reloads_state_inside_each_lock(tmp_path, monkeypatch):
 	test_root = tmp_path.resolve(strict=True)
 	bench_root = _make_layout(test_root)
@@ -643,7 +768,7 @@ def test_post_fsync_error_is_resolved_by_locked_reread(tmp_path, monkeypatch):
 	test_root = tmp_path.resolve(strict=True)
 	bench_root = _make_layout(test_root)
 	repository = AppsStateRepository(bench_root)
-	real_fsync_directory = state_module._fsync_directory
+	real_fsync_directory = state_module.fsync_directory
 	calls = []
 
 	def fsync_then_report_error(directory):
@@ -652,13 +777,37 @@ def test_post_fsync_error_is_resolved_by_locked_reread(tmp_path, monkeypatch):
 		if len(calls) == 1:
 			raise OSError("injected post-fsync report")
 
-	monkeypatch.setattr(state_module, "_fsync_directory", fsync_then_report_error)
+	monkeypatch.setattr(state_module, "fsync_directory", fsync_then_report_error)
 	with repository.mutation() as token:
 		repository.publish(["frappe"], {"frappe": {"idx": 1}}, token=token)
 
 	assert len(calls) == 2
 	assert repository.read_states() == {"frappe": {"idx": 1}}
 	assert not repository.pending_path.exists()
+
+
+@pytest.mark.parametrize("error_number", [errno.EACCES, errno.EBADF])
+def test_persistent_directory_fsync_failure_reports_commit_state_unknown(
+	tmp_path, monkeypatch, error_number
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root = _make_layout(test_root)
+	repository = AppsStateRepository(bench_root)
+
+	def fail_directory_fsync(_directory):
+		raise OSError(error_number, "injected persistent directory fsync failure")
+
+	monkeypatch.setattr(
+		state_module,
+		"fsync_directory",
+		fail_directory_fsync,
+		raising=False,
+	)
+	with repository.mutation() as token:
+		with pytest.raises(AppsStateCommitUnknownError):
+			repository.publish(["frappe"], {"frappe": {"idx": 1}}, token=token)
+
+	assert repository.read_states() == {"frappe": {"idx": 1}}
 
 
 def test_persistent_recovery_failure_reports_commit_state_unknown(

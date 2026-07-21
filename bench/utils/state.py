@@ -5,6 +5,10 @@ lease owner can finish an interrupted two-file publication.  Readers that do
 not participate in this lock remain a compatibility boundary: two independent
 opens can span a generation switch even though each individual file is always
 complete.
+
+Directory durability is best-effort on platforms that report ``EINVAL`` or
+``ENOTSUP`` for directory fsync.  That weaker platform branch is intentionally
+not exercised by this module's tests.
 """
 
 import errno
@@ -20,7 +24,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bench.utils.files import BenchFileLock, UnsafeFileTargetError, atomic_write_text
+from bench.utils.files import (
+	BenchFileLock,
+	UnsafeFileTargetError,
+	atomic_write_text,
+	fsync_directory,
+)
 from bench.utils.paths import SafePath, UnsafePathError
 
 
@@ -82,30 +91,6 @@ class _PendingGeneration:
 
 def _sha256(payload: str) -> str:
 	return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _fsync_directory(directory: Path) -> None:
-	flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-	unsupported_errors = {
-		errno.EACCES,
-		errno.EBADF,
-		errno.EINVAL,
-		getattr(errno, "ENOTSUP", errno.EINVAL),
-	}
-	try:
-		directory_fd = os.open(directory, flags)
-	except OSError as error:
-		if error.errno in unsupported_errors:
-			return
-		raise
-	try:
-		try:
-			os.fsync(directory_fd)
-		except OSError as error:
-			if error.errno not in unsupported_errors:
-				raise
-	finally:
-		os.close(directory_fd)
 
 
 def _read_regular_text(path: Path, *, missing_ok: bool):
@@ -219,8 +204,35 @@ def _parse_pending(payload: str, path: Path) -> _PendingGeneration:
 			)
 		targets[name] = _TargetPayload(target_payload, target_checksum)
 
+	apps_payload = targets["apps.txt"].payload
+	app_names = [] if apps_payload == "" else apps_payload.split("\n")
+	if not all(
+		app_name and "\r" not in app_name and "\n" not in app_name
+		for app_name in app_names
+	):
+		raise AppsStateCorruptError(
+			f"pending apps.txt membership is malformed: {path}"
+		)
+	if len(set(app_names)) != len(app_names):
+		raise AppsStateCorruptError(
+			f"pending apps.txt contains duplicate membership: {path}"
+		)
+
+	def reject_duplicate_keys(pairs):
+		result = {}
+		for name, value in pairs:
+			if name in result:
+				raise AppsStateCorruptError(
+					f"pending apps.json contains duplicate keys: {path}"
+				)
+			result[name] = value
+		return result
+
 	try:
-		states = json.loads(targets["apps.json"].payload)
+		states = json.loads(
+			targets["apps.json"].payload,
+			object_pairs_hook=reject_duplicate_keys,
+		)
 	except (TypeError, ValueError) as error:
 		raise AppsStateCorruptError(
 			f"pending apps.json payload is invalid: {path}"
@@ -228,6 +240,11 @@ def _parse_pending(payload: str, path: Path) -> _PendingGeneration:
 	if not isinstance(states, dict):
 		raise AppsStateCorruptError(
 			f"pending apps.json payload is not a mapping: {path}"
+		)
+	if list(states) != app_names:
+		difference = "order" if set(states) == set(app_names) else "membership"
+		raise AppsStateCorruptError(
+			f"pending application {difference} differs between manifests: {path}"
 		)
 	return _PendingGeneration(generation, targets)
 
@@ -444,7 +461,7 @@ class AppsStateRepository:
 	def _fsync_sites_locked(self, token: AppsStateMutationToken) -> None:
 		self._validate_token(token)
 		try:
-			_fsync_directory(self.sites_path)
+			fsync_directory(self.sites_path)
 		finally:
 			self._validate_token(token)
 
@@ -503,12 +520,25 @@ class AppsStateRepository:
 			for app in app_names
 		):
 			raise ValueError("each application name must fit on one non-empty line")
+		if len(set(app_names)) != len(app_names):
+			raise AppsStateInvariantError(
+				"application manifest contains duplicate names"
+			)
 		if not isinstance(states, Mapping):
 			raise TypeError("states must be a mapping")
 		if not all(isinstance(name, str) for name in states):
 			raise TypeError("state keys must be application names")
+		if set(states) != set(app_names):
+			raise AppsStateInvariantError(
+				"apps.txt and apps.json must describe the same applications"
+			)
+		states_snapshot = {name: states[name] for name in app_names}
 		try:
-			states_payload = json.dumps(dict(states), indent=4, allow_nan=False)
+			states_payload = json.dumps(
+				states_snapshot,
+				indent=4,
+				allow_nan=False,
+			)
 		except (TypeError, ValueError) as error:
 			raise AppsStateWriteError(
 				"application state could not be serialized"
