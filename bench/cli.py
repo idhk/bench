@@ -24,11 +24,12 @@ from bench.utils import (
 	is_dist_editable,
 	is_root,
 	log,
+	redact_argv,
 	setup_logging,
 	get_cmd_from_sysargv,
 )
 from bench.utils.bench import get_env_cmd
-from importlib.util import find_spec
+from bench.utils.process import format_safe_exception
 
 
 # these variables are used to show dynamic outputs on the terminal
@@ -40,24 +41,35 @@ bench.LOG_BUFFER = []
 
 change_uid_msg = "You should not run this command as root"
 src = os.path.dirname(__file__)
-SKIP_MODULE_TRACEBACK = ("click",)
 
 
 @contextmanager
-def execute_cmd(check_for_update=True, command: str = None, logger: Logger = None):
+def execute_cmd(check_for_update=True, command=None, logger: Logger = None):
 	if check_for_update:
 		atexit.register(check_latest_version)
+	try:
+		safe_argv = redact_argv(sys.argv if command is None else command)
+	except (TypeError, ValueError):
+		safe_argv = ["<redacted>"]
 
 	try:
 		yield
 	except BaseException as e:
-		return_code = getattr(e, "code", 1)
+		return_code = getattr(e, "code", None)
+		if isinstance(e, SystemExit) and return_code is None:
+			return_code = 0
+		elif type(return_code) is not int:
+			return_code = getattr(e, "returncode", 1)
+		if type(return_code) is not int:
+			return_code = 1
 
 		if isinstance(e, Exception):
-			click.secho(f"ERROR: {e}", fg="red")
+			click.secho(f"ERROR: {format_safe_exception(e)}", fg="red")
 
 		if return_code:
-			logger.warning(f"{command} executed with exit code {return_code}")
+			logger.warning(
+				"argv=%r exited with status %d", safe_argv, return_code
+			)
 
 		raise e
 
@@ -67,7 +79,7 @@ def cli():
 	global from_command_line, bench_config, is_envvar_warn_set, verbose
 
 	from_command_line = True
-	command = " ".join(sys.argv)
+	command_argv = redact_argv(sys.argv)
 	argv = set(sys.argv)
 	is_envvar_warn_set = not (os.environ.get("BENCH_DEVELOPER") or os.environ.get("CI"))
 	is_cli_command = len(sys.argv) > 1 and not argv.intersection({"src", "--version"})
@@ -78,7 +90,7 @@ def cli():
 
 	change_working_directory()
 	logger = setup_logging()
-	logger.info(command)
+	logger.info("argv=%r", command_argv)
 
 	bench_config = get_config(".")
 
@@ -128,7 +140,9 @@ def cli():
 		bench_command()
 
 	if cmd_from_sys in bench_command.commands:
-		with execute_cmd(check_for_update=is_cli_command, command=command, logger=logger):
+		with execute_cmd(
+			check_for_update=is_cli_command, command=command_argv, logger=logger
+		):
 			bench_command()
 
 	if in_bench:
@@ -245,23 +259,9 @@ def setup_clear_cache():
 
 
 def setup_exception_handler():
-	from traceback import format_exception
-	from bench.exceptions import CommandFailedError
-
-	def handle_exception(exc_type, exc_info, tb):
-		if exc_type == CommandFailedError:
-			print("".join(generate_exc(exc_type, exc_info, tb)))
-		else:
-			sys.__excepthook__(exc_type, exc_info, tb)
-
-	def generate_exc(exc_type, exc_info, tb):
-		TB_SKIP = [
-			os.path.dirname(find_spec(module).origin) for module in SKIP_MODULE_TRACEBACK
-		]
-
-		for tb_line in format_exception(exc_type, exc_info, tb):
-			for skip_module in TB_SKIP:
-				if skip_module not in tb_line:
-					yield tb_line
+	def handle_exception(_exc_type, exc_info, _tb):
+		click.secho(
+			f"ERROR: {format_safe_exception(exc_info)}", fg="red", err=True
+		)
 
 	sys.excepthook = handle_exception
