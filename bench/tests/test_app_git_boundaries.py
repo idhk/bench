@@ -1,24 +1,60 @@
+import logging
+import os
 from types import SimpleNamespace
 
 import pytest
 
 import bench.app as app_module
 import bench.utils.app as app_utils
+from bench.app import App
+from bench.bench import Bench
 
 
-def test_get_upstream_version_passes_branch_and_app_as_argv(monkeypatch):
+def _make_bench(root):
+	for relative in ("apps", "sites", "config", "logs", "config/pids"):
+		(root / relative).mkdir(parents=True, exist_ok=True)
+	(root / "sites" / "common_site_config.json").write_text(
+		'{"release_bench": true}', encoding="utf-8"
+	)
+	return root
+
+
+def _bound_soft_link_app(bench, source):
+	app = object.__new__(App.__wrapped__)
+	app.bench = bench
+	app.soft_link = True
+	app.name = os.path.relpath(source)
+	app.mount_path = str(source.resolve())
+	app.repo = app.app_name = source.name
+	app.tag = None
+	return app
+
+
+def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatch):
+	bench_root = tmp_path / "bench with spaces"
+	repo_dir = bench_root / "apps" / "demo-app"
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert repo_dir.resolve(strict=False).is_relative_to(tmp_path.resolve())
 	calls = []
 	outputs = iter(["", "__version__ = '16.0.0'\n"])
+
+	def legacy_sink(*_args, **_kwargs):
+		pytest.fail("legacy process sink used")
 
 	def fake_run_checked(argv, **kwargs):
 		calls.append((argv, kwargs))
 		return SimpleNamespace(stdout=next(outputs))
 
 	monkeypatch.setattr(app_utils, "run_checked", fake_run_checked, raising=False)
+	monkeypatch.setattr(Bench.__wrapped__, "run", legacy_sink)
+	monkeypatch.setattr(app_utils.subprocess, "run", legacy_sink)
+	monkeypatch.setattr(app_utils.subprocess, "check_output", legacy_sink)
 
 	assert (
 		app_utils.get_upstream_version(
-			"demo-app", branch="--option-shaped-ref", bench_path="/tmp/bench"
+			"demo-app",
+			branch="--option-shaped-ref",
+			bench_path=str(bench_root),
 		)
 		== "16.0.0"
 	)
@@ -33,7 +69,7 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(monkeypatch):
 				"upstream",
 				"--option-shaped-ref",
 			],
-			{"cwd": "/tmp/bench/apps/demo-app"},
+			{"cwd": str(repo_dir)},
 		),
 		(
 			[
@@ -45,10 +81,103 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(monkeypatch):
 			{
 				"capture_output": True,
 				"merge_stderr": True,
-				"cwd": "/tmp/bench/apps/demo-app",
+				"cwd": str(repo_dir),
 			},
 		),
 	]
+
+
+def test_bound_app_get_uses_complete_argv_and_never_bench_run(
+	tmp_path, monkeypatch
+):
+	root = _make_bench(tmp_path / "bench with spaces")
+	source = tmp_path / "relative source with spaces"
+	source.mkdir()
+	bench = Bench.__wrapped__(str(root))
+	clone = App.__wrapped__(
+		"https://git.example.com/org/demo.git",
+		branch="--option-shaped-ref",
+		bench=bench,
+	)
+	soft_link = _bound_soft_link_app(bench, source)
+	calls = []
+	monkeypatch.setattr(
+		bench,
+		"run",
+		lambda *_args, **_kwargs: pytest.fail("App.get fell back to Bench.run"),
+	)
+	monkeypatch.setattr(
+		app_module,
+		"run_checked",
+		lambda argv, **kwargs: calls.append((argv, kwargs))
+		or SimpleNamespace(stdout="", stderr=""),
+	)
+	monkeypatch.chdir(tmp_path)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (root / "apps").resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		clone.get(token=token)
+		soft_link.get(token=token)
+
+	assert calls[0][0] == [
+		"git",
+		"clone",
+		"--branch",
+		"--option-shaped-ref",
+		"--origin",
+		"upstream",
+		"--",
+		"https://git.example.com/org/demo.git",
+	]
+	assert calls[0][1]["cwd"] == root / "apps"
+	assert calls[1][0] == ["ln", "-s", "--", str(source.resolve())]
+	assert calls[1][1]["cwd"] == root / "apps"
+
+
+@pytest.mark.parametrize("exit_code", [0, 19])
+def test_git_clone_child_output_and_trace_environment_are_suppressed(
+	tmp_path, monkeypatch, capsys, caplog, exit_code
+):
+	secret = "git-child-secret-marker"
+	root = _make_bench(tmp_path / "bench")
+	fake_bin = tmp_path / "fake-bin"
+	fake_bin.mkdir()
+	fake_git = fake_bin / "git"
+	fake_git.write_text(
+		"#!/bin/sh\n"
+		'printf "%s\\n" "$*"\n'
+		'printf "%s %s\\n" "$GIT_TRACE2_EVENT" "$*" >&2\n'
+		'exit "$FAKE_GIT_EXIT"\n',
+		encoding="utf-8",
+	)
+	fake_git.chmod(0o755)
+	monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+	monkeypatch.setenv("FAKE_GIT_EXIT", str(exit_code))
+	monkeypatch.setenv("GIT_TRACE", "1")
+	monkeypatch.setenv("GIT_TRACE_CURL", "1")
+	monkeypatch.setenv("GIT_CURL_VERBOSE", "1")
+	monkeypatch.setenv("GIT_TRACE2_EVENT", secret)
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__(
+		f"https://oauth-user:{secret}@git.example.com/org/demo.git",
+		bench=bench,
+	)
+	caplog.set_level(logging.DEBUG, logger=app_module.logger.name)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (root / "apps").resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		if exit_code:
+			with pytest.raises(Exception) as error:
+				app.get(token=token)
+			assert secret not in str(error.value)
+		else:
+			app.get(token=token)
+
+	captured = capsys.readouterr()
+	rendered = captured.out + captured.err + caplog.text
+	assert secret not in rendered
 
 
 @pytest.mark.parametrize("from_state", [True, False])

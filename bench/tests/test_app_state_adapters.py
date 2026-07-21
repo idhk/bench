@@ -133,6 +133,108 @@ def test_app_adapter_rejects_token_from_another_repository_same_path(tmp_path):
 			app.update_app_state(token=token)
 
 
+def test_relative_bound_bench_uses_original_root_after_chdir(tmp_path, monkeypatch):
+	workspace = tmp_path / "workspace"
+	workspace.mkdir()
+	root = _bench_root(workspace)
+	decoy_parent = workspace / "other cwd"
+	decoy_parent.mkdir()
+	decoy = _bench_root(decoy_parent)
+	for bench_root, version in ((root, "target"), (decoy, "decoy")):
+		app_dir = bench_root / "apps" / "demo"
+		app_dir.mkdir()
+		(app_dir / "pyproject.toml").write_text(
+			f'[project]\nname = "demo"\nversion = "{version}"\n',
+			encoding="utf-8",
+		)
+
+	monkeypatch.chdir(workspace)
+	bench = Bench.__wrapped__("bench with spaces")
+	app = App.__wrapped__(
+		"https://git.example.com/org/demo.git",
+		bench=bench,
+	)
+	process_calls = []
+	monkeypatch.setattr(
+		app_module,
+		"run_checked",
+		lambda argv, **kwargs: process_calls.append((argv, kwargs))
+		or SimpleNamespace(stdout="", stderr=""),
+	)
+	monkeypatch.chdir(decoy_parent)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (root / "apps" / "demo").resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app.get(token=token)
+
+	assert process_calls[0][1]["cwd"] == root / "apps"
+	assert app.get_pyproject()["project"]["version"] == "target"
+
+
+def test_install_app_anchors_every_side_effect_to_bound_root_after_chdir(
+	tmp_path, monkeypatch
+):
+	workspace = tmp_path / "workspace"
+	workspace.mkdir()
+	root = _bench_root(workspace)
+	decoy_parent = workspace / "other cwd"
+	decoy_parent.mkdir()
+	decoy = _bench_root(decoy_parent)
+	for bench_root, developer_mode in ((root, False), (decoy, True)):
+		(bench_root / "apps" / "demo").mkdir()
+		(bench_root / "sites" / "common_site_config.json").write_text(
+			json.dumps({"developer_mode": developer_mode}), encoding="utf-8"
+		)
+
+	monkeypatch.chdir(workspace)
+	bench = Bench.__wrapped__("bench with spaces")
+	monkeypatch.chdir(decoy_parent)
+	process_calls = []
+	sync_calls = []
+	build_calls = []
+	dev_calls = []
+	monkeypatch.setattr(app_module, "use_uv", lambda: False)
+	monkeypatch.setattr(app_module.logger, "log", lambda *_args, **_kwargs: None)
+	monkeypatch.setattr(
+		bench,
+		"run",
+		lambda command, **kwargs: process_calls.append((command, kwargs)),
+	)
+	monkeypatch.setattr(
+		bench.apps, "sync", lambda **kwargs: sync_calls.append(kwargs)
+	)
+	monkeypatch.setattr(
+		app_module,
+		"build_assets",
+		lambda **kwargs: build_calls.append(kwargs),
+	)
+	monkeypatch.setattr(
+		app_module,
+		"install_python_dev_dependencies",
+		lambda **kwargs: dev_calls.append(kwargs),
+	)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert (root / "apps" / "demo").resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app_module.install_app(
+			"demo",
+			bench_path=bench.name,
+			bench=bench,
+			token=token,
+			restart_bench=False,
+		)
+
+	assert str(root / "env" / "bin" / "python") in process_calls[0][0]
+	assert str(decoy) not in process_calls[0][0]
+	assert sync_calls[0]["app_dir"] == str(root / "apps" / "demo")
+	assert build_calls == [
+		{"bench_path": str(root), "app": "demo", "using_cached": False}
+	]
+	assert dev_calls == []
+
+
 def test_install_app_borrowed_token_uses_exact_bench_instance(tmp_path, monkeypatch):
 	root = _bench_root(tmp_path)
 	bench = Bench.__wrapped__(str(root))

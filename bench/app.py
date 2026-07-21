@@ -24,7 +24,7 @@ import semantic_version as sv
 
 # imports - module imports
 import bench
-from bench.exceptions import DependencyCycleError
+from bench.exceptions import CommandFailedError, DependencyCycleError
 from bench.utils import (
 	UNSET_ARG,
 	fetch_details_from_tag,
@@ -38,8 +38,12 @@ from bench.utils import (
 	get_file_md5,
 	use_uv,
 )
-from bench.utils.bench import build_assets, install_python_dev_dependencies
-from bench.utils.process import redact_argv, run_checked
+from bench.utils.bench import (
+	build_assets,
+	get_env_cmd,
+	install_python_dev_dependencies,
+)
+from bench.utils.process import format_safe_exception, redact_argv, run_checked
 from bench.utils.paths import SafePath, UnsafePathError
 from bench.utils.git import GitUrlParseError, parse_git_url
 from bench.utils.render import step
@@ -49,6 +53,18 @@ if typing.TYPE_CHECKING:
 
 
 logger = logging.getLogger(bench.PROJECT_NAME)
+
+_DISABLED_GIT_TRACE_ENV = {
+	"GIT_CURL_VERBOSE",
+	"GIT_TRACE",
+	"GIT_TRACE_CURL",
+	"GIT_TRACE_CURL_NO_DATA",
+	"GIT_TRACE_PACK_ACCESS",
+	"GIT_TRACE_PACKET",
+	"GIT_TRACE_PERFORMANCE",
+	"GIT_TRACE_SETUP",
+	"GIT_TRACE_SHALLOW",
+}
 
 
 def _require_directory(path: SafePath) -> SafePath:
@@ -66,6 +82,21 @@ def _bench_root(bench_instance) -> SafePath:
 
 def _bench_apps_root(bench_instance) -> SafePath:
 	return _require_directory(SafePath.child_component(_bench_root(bench_instance), "apps"))
+
+
+def _bound_bench_root(bench_instance, supplied_path=None) -> SafePath:
+	root = _bench_root(bench_instance)
+	if supplied_path is None or os.fspath(supplied_path) == os.fspath(
+		bench_instance.name
+	):
+		return root
+	try:
+		candidate = SafePath.root_argument(supplied_path)
+	except (OSError, UnsafePathError):
+		raise ValueError("bench_path must identify the supplied Bench") from None
+	if candidate.path != root.path:
+		raise ValueError("bench_path must identify the supplied Bench")
+	return root
 
 
 def _app_path_guard(
@@ -127,6 +158,13 @@ def _safe_app_label(app) -> str:
 		if isinstance(candidate, str) and candidate:
 			return redact_argv([candidate])[0]
 	return "application"
+
+
+def _git_env_without_tracing() -> dict[str, str]:
+	trace_names = _DISABLED_GIT_TRACE_ENV | {
+		name for name in os.environ if name.startswith("GIT_TRACE2")
+	}
+	return {name: "0" for name in trace_names}
 
 
 class AppMeta:
@@ -298,6 +336,7 @@ class App(AppMeta):
 	@step(title="Fetching App {repo}", success="App {repo} Fetched")
 	def get(self, *, token):
 		self.bench.apps.validate_mutation_token(token=token)
+		apps_root = _bench_apps_root(self.bench)
 
 		if not self.soft_link:
 			argv = ["git", "clone"]
@@ -307,18 +346,26 @@ class App(AppMeta):
 				argv.extend(["--depth", "1"])
 			argv.extend(["--origin", "upstream", "--", self.url])
 		else:
-			argv = ["ln", "-s", "--", self.name]
+			argv = ["ln", "-s", "--", self.mount_path]
 
 		fetch_txt = f"Getting {self.repo}"
 		click.secho(fetch_txt, fg="yellow")
-		logger.log(fetch_txt)
+		logger.info(fetch_txt)
 
-		run_checked(
-			argv,
-			cwd=os.path.join(self.bench.name, "apps"),
-			display=True,
-		)
-		self.bench.apps.validate_mutation_token(token=token)
+		try:
+			run_checked(
+				argv,
+				cwd=apps_root.path,
+				env=_git_env_without_tracing() if not self.soft_link else None,
+				capture_output=True,
+				display=True,
+			)
+		except Exception as error:
+			raise CommandFailedError(
+				f"App fetch failed: {format_safe_exception(error)}"
+			) from None
+		finally:
+			self.bench.apps.validate_mutation_token(token=token)
 
 	@step(title="Archiving App {repo}", success="App {repo} Archived")
 	def remove(self, no_backup: bool = False, *, token):
@@ -388,8 +435,9 @@ class App(AppMeta):
 		self.validate_app_dependencies()
 
 		verbose = bench.cli.verbose or verbose
+		bench_root = _bench_root(self.bench)
 		app_name = get_app_name(
-			self.bench.name,
+			str(bench_root.path),
 			self.app_name,
 			bench_apps=self.bench.apps,
 			token=token,
@@ -404,7 +452,7 @@ class App(AppMeta):
 		install_app(
 			app=app_name,
 			tag=self.tag,
-			bench_path=self.bench.name,
+			bench_path=str(bench_root.path),
 			verbose=verbose,
 			skip_assets=skip_assets,
 			restart_bench=restart_bench,
@@ -457,8 +505,14 @@ class App(AppMeta):
 		if self.pyproject:
 			return self.pyproject
 
-		apps_path = os.path.join(os.path.abspath(self.bench.name), "apps")
-		pyproject_path = os.path.join(apps_path, self.app_name, "pyproject.toml")
+		app_path = _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=False,
+			allow_leaf_symlink=True,
+		)
+		app_path.revalidate()
+		pyproject_path = app_path.path / "pyproject.toml"
 		self.pyproject = get_pyproject(pyproject_path)
 		return self.pyproject
 
@@ -1173,7 +1227,7 @@ def new_app(app, no_git=None, bench_path="."):
 			return
 		args.append(no_git)
 
-	logger.log(f"creating new app {app}")
+	logger.info("creating new app %s", _safe_app_label(app))
 	run_frappe_cmd(*args, bench_path=bench_path)
 	install_app(app, bench_path=bench_path)
 
@@ -1194,16 +1248,15 @@ def install_app(
 ):
 	import bench.cli as bench_cli
 	from bench.bench import Bench
+	from bench.config.common_site_config import get_config
 	from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 
 	if token is not None and bench is None:
 		raise TypeError("bench is required when borrowing a mutation token")
 	if bench is None:
 		bench = Bench(bench_path)
-	elif os.path.abspath(os.fspath(bench.name)) != os.path.abspath(
-		os.fspath(bench_path)
-	):
-		raise ValueError("bench_path must identify the supplied Bench")
+	bench_root = _bound_bench_root(bench, bench_path)
+	bench_path = str(bench_root.path)
 
 	if token is None:
 		with bench.apps.mutation() as owned_token:
@@ -1224,18 +1277,30 @@ def install_app(
 
 	install_text = f"Installing {app}"
 	click.secho(install_text, fg="yellow")
-	logger.log(install_text)
+	logger.info(install_text)
 
 	if resolution == UNSET_ARG:
 		resolution = []
 
-	conf = bench.conf
+	conf = get_config(bench_path)
 
 	verbose = bench_cli.verbose or verbose
 	quiet_flag = "" if verbose else "--quiet"
 	cache_flag = "--no-cache-dir" if no_cache else ""
 
-	app_path = os.path.realpath(os.path.join(bench_path, "apps", app))
+	app_guard = _app_path_guard(
+		bench,
+		app,
+		must_exist=False,
+		allow_leaf_symlink=True,
+	)
+	app_guard.revalidate()
+	app_path = str(
+		app_guard.path.resolve(strict=True)
+		if app_guard.leaf_is_symlink
+		else app_guard.path
+	)
+	python = get_env_cmd("python", bench_path=bench_path)
 
 	env = None
 
@@ -1254,7 +1319,8 @@ def install_app(
 		try:
 			# Avoid upgrade flag  on a fresh install; see #1683
 			bench.run(
-				f"uv pip install {quiet_flag} -e {app_path} {cache_flag} --python {bench.python}",
+				f"uv pip install {quiet_flag} -e {app_path} {cache_flag} --python {python}",
+				cwd=bench_path,
 				env=env,
 			)
 		except Exception as e:
@@ -1263,7 +1329,8 @@ def install_app(
 	else:
 		try:
 			bench.run(
-				f"{bench.python} -m pip install {quiet_flag} --upgrade -e {app_path} {cache_flag}",
+				f"{python} -m pip install {quiet_flag} --upgrade -e {app_path} {cache_flag}",
+				cwd=bench_path,
 				env=env,
 			)
 		except Exception as e:
@@ -1296,7 +1363,10 @@ def install_app(
 	if restart_bench:
 		# Avoiding exceptions here as production might not be set-up
 		# OR we might just be generating docker images.
-		bench.reload(_raise=False)
+		reload_bench = (
+			bench if os.fspath(bench.name) == bench_path else Bench(bench_path)
+		)
+		reload_bench.reload(_raise=False)
 
 	bench.apps.validate_mutation_token(token=token)
 
@@ -1361,7 +1431,7 @@ Here are your choices:
 					bench.run(f"git fetch {remote} --unshallow", cwd=app_dir)
 
 			branch = get_current_branch(app, bench_path=bench_path)
-			logger.log(f"pulling {app}")
+			logger.info("pulling %s", _safe_app_label(app))
 			if reset:
 				reset_cmd = f"git reset --hard {remote}/{branch}"
 				if bench.conf.get("shallow_clone"):

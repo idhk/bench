@@ -24,7 +24,7 @@ from bench.exceptions import (
 	VersionNotFound,
 )
 from bench.utils.process import ProcessExecutionError, run_checked
-from bench.utils.paths import SafePath
+from bench.utils.paths import SafePath, UnsafePathError
 
 
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
@@ -389,10 +389,20 @@ def get_app_name(
 		from bench.bench import Bench
 
 		bench_apps = Bench(bench_path).apps
-	if os.path.abspath(os.fspath(bench_apps.bench.name)) != os.path.abspath(
-		os.fspath(bench_path)
-	):
-		raise ValueError("bench_path must identify the supplied BenchApps")
+	bound_name = os.fspath(bench_apps.bench.name)
+	root_argument = getattr(
+		bench_apps.bench, "_root_argument", os.path.abspath(bound_name)
+	)
+	root = SafePath.root_argument(root_argument)
+	if os.fspath(bench_path) != bound_name:
+		try:
+			candidate = SafePath.root_argument(bench_path)
+		except (OSError, UnsafePathError):
+			raise ValueError(
+				"bench_path must identify the supplied BenchApps"
+			) from None
+		if candidate.path != root.path:
+			raise ValueError("bench_path must identify the supplied BenchApps")
 	if token is None:
 		with bench_apps.mutation() as owned_token:
 			return get_app_name(
@@ -404,10 +414,6 @@ def get_app_name(
 	bench_apps.validate_mutation_token(token=token)
 
 	app_name = None
-	root_argument = getattr(
-		bench_apps.bench, "_root_argument", os.path.abspath(bench_apps.bench.name)
-	)
-	root = SafePath.root_argument(root_argument)
 	apps_root = SafePath.child_component(root, "apps")
 	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
 		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
