@@ -1,5 +1,4 @@
 # imports - standard imports
-import subprocess
 from functools import lru_cache
 import os
 import shutil
@@ -35,6 +34,7 @@ from bench.utils.bench import (
 )
 from bench.utils.render import job, step
 from bench.utils.app import get_app_name, get_current_version
+from bench.utils.process import run_checked
 from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 from bench.app import is_git_repo
 
@@ -234,19 +234,17 @@ class BenchApps(MutableSequence):
 			is_repo = is_git_repo(app_dir)
 			if is_repo:
 				if not branch:
-					branch = (
-						subprocess.check_output(
-							"git rev-parse --abbrev-ref HEAD", shell=True, cwd=app_dir
-						)
-						.decode("utf-8")
-						.rstrip()
-					)
+					branch = run_checked(
+						["git", "rev-parse", "--abbrev-ref", "HEAD"],
+						capture_output=True,
+						cwd=app_dir,
+					).stdout.rstrip()
 
-				commit_hash = (
-					subprocess.check_output(f"git rev-parse {branch}", shell=True, cwd=app_dir)
-					.decode("utf-8")
-					.rstrip()
-				)
+				commit_hash = run_checked(
+					["git", "rev-parse", branch],
+					capture_output=True,
+					cwd=app_dir,
+				).stdout.rstrip()
 
 			self.states[app_name] = {
 				"is_repo": is_repo,
