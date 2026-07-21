@@ -33,6 +33,20 @@ _SENSITIVE_OPTION_PARTS = {
     "token",
 }
 _SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
+_SENSITIVE_COMPACT_SUFFIXES = {
+    "accesskey",
+    "accesstoken",
+    "apikey",
+    "apitoken",
+    "authtoken",
+    "bearertoken",
+    "clientsecret",
+    "idtoken",
+    "oauthtoken",
+    "privatekey",
+    "refreshtoken",
+    "secretkey",
+}
 _KNOWN_POSITIONAL_SECRETS = {
     "set-admin-password": (0,),
     "set-password": (1,),
@@ -41,10 +55,15 @@ _URL_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 
 def _is_sensitive_name(name: str) -> bool:
-    normalized = name.lstrip("-").replace("_", "-").casefold()
+    normalized = name.lstrip("-").replace("_", "-")
+    normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", normalized)
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", normalized).casefold()
     parts = set(filter(None, normalized.split("-")))
-    return bool(parts & _SENSITIVE_OPTION_PARTS) or any(
-        key_option in normalized for key_option in _SENSITIVE_KEY_OPTIONS
+    compact = normalized.replace("-", "")
+    return (
+        bool(parts & _SENSITIVE_OPTION_PARTS)
+        or any(key_option in normalized for key_option in _SENSITIVE_KEY_OPTIONS)
+        or any(compact.endswith(suffix) for suffix in _SENSITIVE_COMPACT_SUFFIXES)
     )
 
 
@@ -72,6 +91,8 @@ def _redact_query_like(value: str) -> str:
     if not value:
         return value
     decoded = unquote_plus(value)
+    if ";" in value or ";" in decoded:
+        return _REDACTED
     if "=" not in value:
         return _REDACTED if "=" in decoded else value
     if decoded.count("&") != value.count("&") or decoded.count("=") != value.count(
@@ -783,6 +804,8 @@ def create_site(
         subprocess.run(
             command,
             check=True,
+            capture_output=True,
+            text=True,
         )
         logging.info("New site creation completed")
     except Exception as error:

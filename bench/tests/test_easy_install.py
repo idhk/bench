@@ -2,6 +2,7 @@ import ast
 import importlib.util
 import logging
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -93,7 +94,12 @@ def test_create_site_failure_redacts_log_terminal_and_preserves_execution_argv(
 	terminal = capsys.readouterr().out
 	log_text = (tmp_path / "easy-install.log").read_text()
 	rendered = terminal + log_text
-	assert executed == [(expected_argv, {"check": True})]
+	assert executed == [
+		(
+			expected_argv,
+			{"check": True, "capture_output": True, "text": True},
+		)
+	]
 	assert result is None
 	for marker in (db_marker, admin_marker, stdout_marker, stderr_marker):
 		assert marker not in rendered
@@ -101,6 +107,59 @@ def test_create_site_failure_redacts_log_terminal_and_preserves_execution_argv(
 	assert "exit status 17" in terminal
 	assert "exit status 17" in log_text
 	assert "CalledProcessError" not in rendered
+	assert "Traceback" not in rendered
+
+
+def test_create_site_failure_redacts_raw_and_encoded_semicolon_urls(
+	easy_install_module, tmp_path, monkeypatch, capsys
+):
+	urls = [
+		"https://example.invalid/repo?view=summary;token=RAW_QUERY_MARKER",
+		"https://example.invalid/repo#view=summary;token=RAW_FRAGMENT_MARKER",
+		"https://example.invalid/repo"
+		"?view=summary%3Btoken=ENCODED_QUERY_MARKER",
+		"https://example.invalid/repo"
+		"#view=summary%3Btoken=ENCODED_FRAGMENT_MARKER",
+	]
+	executed = []
+
+	def fail(argv, **kwargs):
+		executed.append((argv.copy(), kwargs.copy()))
+		raise subprocess.CalledProcessError(19, argv)
+
+	monkeypatch.setattr(easy_install_module.subprocess, "run", fail)
+
+	result = easy_install_module.create_site(
+		"site.example",
+		"project-name",
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+		urls,
+	)
+
+	terminal = capsys.readouterr().out
+	log_text = (tmp_path / "easy-install.log").read_text()
+	rendered = terminal + log_text
+	assert result is None
+	assert [executed[0][0][index] for index in (12, 14, 16, 18)] == urls
+	assert executed[0][1] == {
+		"check": True,
+		"capture_output": True,
+		"text": True,
+	}
+	for marker in (
+		"RAW_QUERY_MARKER",
+		"RAW_FRAGMENT_MARKER",
+		"ENCODED_QUERY_MARKER",
+		"ENCODED_FRAGMENT_MARKER",
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+	):
+		assert marker not in rendered
+	assert "https://example.invalid/repo?<redacted>" in terminal
+	assert "https://example.invalid/repo#<redacted>" in terminal
+	assert "https://example.invalid/repo?<redacted>" in log_text
+	assert "https://example.invalid/repo#<redacted>" in log_text
 	assert "Traceback" not in rendered
 
 
@@ -144,6 +203,62 @@ def test_create_site_failure_never_renders_arbitrary_exception_or_chain(
 	assert "<redacted>" in terminal
 	assert "<redacted>" in log_text
 	assert "Traceback" not in rendered
+
+
+@pytest.mark.parametrize("exit_status", [0, 23])
+def test_create_site_captures_real_child_output_on_success_and_failure(
+	easy_install_module, tmp_path, monkeypatch, capfd, exit_status
+):
+	stdout_marker = "REAL_CHILD_STDOUT_MARKER"
+	stderr_marker = "REAL_CHILD_STDERR_MARKER"
+	real_run = subprocess.run
+	observed_options = []
+
+	def run_child(_argv, **kwargs):
+		observed_options.append(kwargs.copy())
+		return real_run(
+			[
+				sys.executable,
+				"-c",
+				"import sys; "
+				f"print({stdout_marker!r}, flush=True); "
+				f"print({stderr_marker!r}, file=sys.stderr, flush=True); "
+				f"raise SystemExit({exit_status})",
+			],
+			**kwargs,
+		)
+
+	monkeypatch.setattr(easy_install_module.subprocess, "run", run_child)
+
+	result = easy_install_module.create_site(
+		"site.example",
+		"project-name",
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+	)
+
+	captured = capfd.readouterr()
+	log_text = (tmp_path / "easy-install.log").read_text()
+	rendered = captured.out + captured.err + log_text
+	assert result is None
+	for marker in (
+		stdout_marker,
+		stderr_marker,
+		"DB_VALUE_MARKER",
+		"ADMIN_VALUE_MARKER",
+	):
+		assert marker not in rendered
+	assert observed_options == [
+		{"check": True, "capture_output": True, "text": True}
+	]
+	if exit_status:
+		assert "exit status 23" in captured.out
+		assert "exit status 23" in log_text
+		assert "<redacted>" in captured.out
+		assert "<redacted>" in log_text
+	else:
+		assert "New site creation completed" in log_text
+		assert "Bench site creation failed" not in rendered
 
 
 def test_easy_install_keeps_standalone_runtime_boundary():
@@ -269,6 +384,84 @@ def test_standalone_redactor_matches_shared_long_option_contract(
 	assert argv == original
 
 
+@pytest.mark.parametrize(
+	"name",
+	[
+		"accesskey",
+		"accesstoken",
+		"apikey",
+		"apitoken",
+		"authtoken",
+		"bearertoken",
+		"clientsecret",
+		"idtoken",
+		"oauthtoken",
+		"privatekey",
+		"refreshtoken",
+		"secretkey",
+		"apiKey",
+		"ClientSecret",
+		"APIKey",
+		"OAuthToken",
+	],
+)
+def test_standalone_redactor_matches_shared_compact_name_contract(
+	easy_install_module, name
+):
+	argv = ["tool", f"--{name}=COMPACT_NAME_MARKER"]
+	expected = ["tool", f"--{name}=<redacted>"]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == expected
+	assert easy_install_module._redact_argv(argv) == expected
+	assert argv == original
+
+
+def test_standalone_redactor_preserves_c08_non_sensitive_names(
+	easy_install_module,
+):
+	argv = ["tool", "-p", "ordinary-short-value", "--monkey=ordinary-animal"]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == original
+	assert easy_install_module._redact_argv(argv) == original
+	assert argv == original
+
+
+def test_standalone_redactor_matches_shared_c08_context_vector(
+	easy_install_module,
+):
+	argv = [
+		"tool",
+		"--apiKey",
+		"OPTION_SEPARATE_MARKER",
+		"--APIKey=OPTION_EQUAL_MARKER",
+		"ACCESSKEY=ENV_MARKER",
+		"https://example.invalid/repo?authToken=QUERY_MARKER"
+		"#clientSecret=FRAGMENT_MARKER",
+		"-p",
+		"ordinary-short-value",
+		"--monkey=ordinary-animal",
+	]
+	expected = [
+		"tool",
+		"--apiKey",
+		"<redacted>",
+		"--APIKey=<redacted>",
+		"ACCESSKEY=<redacted>",
+		"https://example.invalid/repo?authToken=<redacted>"
+		"#clientSecret=<redacted>",
+		"-p",
+		"ordinary-short-value",
+		"--monkey=ordinary-animal",
+	]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == expected
+	assert easy_install_module._redact_argv(argv) == expected
+	assert argv == original
+
+
 def test_standalone_redactor_matches_shared_environment_contract(
 	easy_install_module,
 ):
@@ -282,6 +475,36 @@ def test_standalone_redactor_matches_shared_environment_contract(
 		"tool",
 		"ACCESS_TOKEN=<redacted>",
 		"REMOTE_URL=https://<redacted>@example.invalid/repo?token=<redacted>",
+	]
+	original = argv.copy()
+
+	assert shared_redact_argv(argv) == expected
+	assert easy_install_module._redact_argv(argv) == expected
+	assert argv == original
+
+
+def test_standalone_redactor_matches_shared_c09_semicolon_vector(
+	easy_install_module,
+):
+	argv = [
+		"tool",
+		"https://example.invalid/repo?view=summary&token=STANDARD_MARKER",
+		"https://example.invalid/repo?view=summary",
+		"https://example.invalid/repo?view=summary;token=RAW_QUERY_MARKER",
+		"https://example.invalid/repo#view=summary;token=RAW_FRAGMENT_MARKER",
+		"https://example.invalid/repo"
+		"?view=summary%3Btoken=ENCODED_QUERY_MARKER",
+		"https://example.invalid/repo"
+		"#view=summary%3Btoken=ENCODED_FRAGMENT_MARKER",
+	]
+	expected = [
+		"tool",
+		"https://example.invalid/repo?view=summary&token=<redacted>",
+		"https://example.invalid/repo?view=summary",
+		"https://example.invalid/repo?<redacted>",
+		"https://example.invalid/repo#<redacted>",
+		"https://example.invalid/repo?<redacted>",
+		"https://example.invalid/repo#<redacted>",
 	]
 	original = argv.copy()
 
