@@ -14,9 +14,9 @@
 |---|---|---:|---|
 | F-07 | **CONFIRMED** | High | Remote discovery failures become an empty dependency list; traversal has no graph-wide visiting/resolved state, so a two-node cycle recurses until `RecursionError`, and a shared dependency is traversed twice and can be emitted after a dependent. |
 | F-08 | **CONFIRMED** | High | Manual colon/slash/dot splitting does not implement Git URL grammar. `ssh://`, ports, bracketed IPv6, non-`git` SCP users, and dotted repository names are parsed incorrectly. |
-| F-14 | **CONFIRMED** | High | Update logic assumes a symbolic branch. Core-app detachment fails in preflight; custom-app detachment fails before that app's pull/reset but can do so after update side effects or an unshallow fetch. Mounted metadata also discards the tag/commit identity. |
+| F-14 | **CONFIRMED** | High | Ref-sensitive paths assume a symbolic branch. Core-app detachment fails in preflight after `patches.run` and before maintenance mode/backup/pull; custom-app detachment fails when `pull_apps` reaches that app, before that app's pull/reset but potentially after maintenance mode, optional backup, earlier app updates, or a pre-branch unshallow fetch. Mounted metadata also discards the tag/commit identity. |
 | F-16 | **CONFIRMED** | High | Installed-app selection performs a raw substring search across the complete `pip freeze` text, causing both false positives and PEP 503 normalization false negatives. |
-| F-17 | **NOT CONFIRMED as an unconditional runtime defect; CONFIRMED as a conditional resolver incompatibility** | High for the tested topology and pinned dependency snapshots | Bench ran successfully with Click 8.2.1. The `~=8.2.0` constraint is compatible with the sampled Frappe v15 snapshot, but has no version intersection with the sampled v16/develop snapshots if both distributions are installed into one environment. |
+| F-17 | **NOT CONFIRMED as an unconditional runtime defect; CONFIRMED as a conditional resolver incompatibility** | High for the tested topology and pinned dependency snapshots | Bench ran successfully with Click 8.2.1. The audited Bench snapshot's `~=8.2.0` constraint is compatible with the 2026-07-21 pinned Frappe v15 snapshot identified in A1-8, but has no version intersection with the pinned v16/develop snapshots identified there when those exact snapshots are co-installed. |
 
 ## A1-2 Method, safety, and root-cause hypotheses
 
@@ -28,9 +28,9 @@ Root-cause hypotheses, all confirmed by the matrices below:
 
 1. F-07: dependency fetch/parse failures are intentionally downgraded by a blanket `except Exception`, while the recursive function allocates a new `OrderedDict` for every frame instead of sharing `visiting` and `resolved` state.
 2. F-08: one parser handles several incompatible URL grammars by delimiter splitting, and `_repo.split(".")[0]` removes everything after the first dot rather than only a terminal `.git` suffix.
-3. F-14: repository state is modeled as a branch string, not a typed Git ref (`branch`, `tag`, or immutable commit). Ref-sensitive update paths assume a symbolic branch: core apps during preflight and custom apps when reached by `pull_apps`.
+3. F-14: repository state is modeled as a branch string, not a typed Git ref (`branch`, `tag`, or immutable commit). Ref-sensitive paths assume a symbolic branch: core apps in preflight after `patches.run` and before maintenance mode/backup/pull, and custom apps when `pull_apps` reaches each app after earlier update side effects may already have occurred.
 4. F-16: a package identifier is compared against a display serialization (`pip freeze` output) instead of parsed, canonical distribution names.
-5. F-17: Bench and Frappe can occupy separate Python environments, but the Click constraints in the pinned Frappe v16/develop snapshots become a hard resolver conflict when co-installed with Bench.
+5. F-17: Bench and Frappe can occupy separate Python environments, but the Click constraints in the 2026-07-21 pinned Frappe v16/develop snapshots identified in A1-8 become a hard resolver conflict when those exact snapshots are co-installed with the audited Bench snapshot.
 
 No freeze-state file was written: the investigation spans `bench/app.py`, `bench/utils/app.py`, `bench/bench.py`, `bench/utils/bench.py`, `bench/utils/__init__.py`, and `pyproject.toml`, while the assignment already imposes the narrower edit lock of this report only.
 
@@ -81,6 +81,8 @@ bench.commands.update.update
           -> git pull or fetch/reset only after a symbolic branch is returned
              bench/app.py:1036-1049
 ```
+
+The symbolic-branch assumption is reached at two different side-effect boundaries: core apps are checked by `validate_branch` in preflight after `patches.run` and before maintenance mode/backup/pull, while each custom app is checked only when `pull_apps` reaches it, after maintenance mode, optional backup, and earlier app updates may already have run; a shallow custom app can also be unshallowed before its branch check.
 
 ### Installed-app matching
 
@@ -198,7 +200,7 @@ Add a parameterized test for every matrix row and assert both parsed metadata an
 
 - Mounted-disk initialization asks GitPython for `active_branch.name`; a detached repository raises `TypeError`, after which both `tag` and `branch` are set to `None`: `bench/app.py:117-129`.
 - `get_current_branch` executes only `git symbolic-ref -q --short HEAD`: `bench/utils/app.py:176-180`.
-- Core `bench update` calls `validate_branch` before backup/pull; Frappe or ERPNext detached at a tag/commit fails there: `bench/utils/bench.py:482-496,667-694`.
+- Core `bench update` calls `validate_branch` in preflight after `patches.run` and before maintenance mode/backup/pull; Frappe or ERPNext detached at a tag/commit fails there: `bench/utils/bench.py:452-496,667-694`.
 - Version-upgrade detection also derives the upstream ref from `get_current_branch`: `bench/utils/app.py:24-38,141-180`.
 - Custom apps reach the same failure in `pull_apps` before that app's pull/reset: `bench/app.py:1013-1049`. In the complete update flow this is after maintenance mode and optional backup, and earlier apps may already have updated: `bench/utils/bench.py:487-496`. A shallow custom app can also execute `git fetch <remote> --unshallow` before branch discovery when `reset=False`: `bench/app.py:1029-1036`.
 - `--reset` does not help because branch discovery occurs before the reset commands: `bench/app.py:1036-1047`.
@@ -219,7 +221,7 @@ Captured branch commands were:
 - normal pull: `git pull  origin main`, then bytecode cleanup;
 - reset: `git fetch --all`, `git reset --hard origin/main`, then bytecode cleanup.
 
-In this non-shallow, single-app harness, no corresponding command was issued for either detached mode. That observation is deliberately narrower than the complete update flow: core-app validation fails in preflight, while a detached custom app can be reached after update side effects, earlier app updates, or the pre-branch unshallow path described above.
+In this non-shallow, single-app harness, no corresponding command was issued for either detached mode. That observation is deliberately narrower than the complete update flow: core-app validation fails in preflight after `patches.run` but before maintenance mode/backup/pull, while a detached custom app can be reached after maintenance mode, optional backup, earlier app updates, or the pre-branch unshallow path described above.
 
 ### Required policy decision and minimal tests
 
@@ -276,32 +278,32 @@ One remaining design issue must be explicit: a Bench app folder can differ from 
 - `bench/tests/test_completions.py` passed: 17 tests and 27 subtests.
 - Bench resolves its app interpreter from `<bench>/env/bin/python`: `bench/bench.py:74-76` and `bench/utils/bench.py:34-50`. App installation targets that interpreter explicitly: `bench/app.py:935-950`. This supports, but does not by itself mandate, an isolated CLI/app-environment topology.
 
-No Bench runtime error was reproduced under the declared Click range. The import of the private Click helper `_check_nested_chain` at `bench/utils/cli.py:3,28` is a future compatibility risk, but it works in the tested Click 8.2.1 environment.
+No Bench runtime error was reproduced under the declared Click range. The private Click helper `_check_nested_chain` at `bench/utils/cli.py:3,28` works in the tested Click 8.2.1 environment; this audit has no runtime evidence for other Click versions and makes no compatibility claim for them.
 
 ### Ecosystem constraint matrix
 
-Official Frappe branch tips were resolved on 2026-07-21 and the inspected files are linked at those immutable commits:
+The moving Frappe branch tips were sampled once on 2026-07-21, resolved to the following immutable commits, and inspected only at those commits:
 
-- v15 at `a3d8090ba80cb91d3ed72ea90bec67df201db5c1`: <https://github.com/frappe/frappe/blob/a3d8090ba80cb91d3ed72ea90bec67df201db5c1/pyproject.toml> declares `Click~=8.2.0`.
-- v16 at `f33ac3f00ab818e21b25ddbec93efb653fd9aa1b`: <https://github.com/frappe/frappe/blob/f33ac3f00ab818e21b25ddbec93efb653fd9aa1b/pyproject.toml> declares `Click~=8.3.1`.
-- develop at `bab93dcf1338aaa7023f0ad365e6834e393ffdde`: <https://github.com/frappe/frappe/blob/bab93dcf1338aaa7023f0ad365e6834e393ffdde/pyproject.toml> declares `Click~=8.4.1`.
+- snapshot labeled v15 at `a3d8090ba80cb91d3ed72ea90bec67df201db5c1`: <https://github.com/frappe/frappe/blob/a3d8090ba80cb91d3ed72ea90bec67df201db5c1/pyproject.toml> declares `Click~=8.2.0`.
+- snapshot labeled v16 at `f33ac3f00ab818e21b25ddbec93efb653fd9aa1b`: <https://github.com/frappe/frappe/blob/f33ac3f00ab818e21b25ddbec93efb653fd9aa1b/pyproject.toml> declares `Click~=8.3.1`.
+- snapshot labeled develop at `bab93dcf1338aaa7023f0ad365e6834e393ffdde`: <https://github.com/frappe/frappe/blob/bab93dcf1338aaa7023f0ad365e6834e393ffdde/pyproject.toml> declares `Click~=8.4.1`.
 
 | Same-environment pair | Sampled common releases | Result |
 |---|---|---|
-| Bench `~=8.2.0` + Frappe v15 `~=8.2.0` | 8.2.0, 8.2.1, 8.2.2 | Satisfiable |
-| Bench `~=8.2.0` + Frappe v16 `~=8.3.1` | none | Unsatisfiable |
-| Bench `~=8.2.0` + Frappe develop `~=8.4.1` | none | Unsatisfiable |
+| Audited Bench snapshot `6dbfd02` (`~=8.2.0`) + pinned Frappe v15 snapshot `a3d8090` (`~=8.2.0`) | 8.2.0, 8.2.1, 8.2.2 | Satisfiable |
+| Audited Bench snapshot `6dbfd02` (`~=8.2.0`) + pinned Frappe v16 snapshot `f33ac3f` (`~=8.3.1`) | none | Unsatisfiable |
+| Audited Bench snapshot `6dbfd02` (`~=8.2.0`) + pinned Frappe develop snapshot `bab93dc` (`~=8.4.1`) | none | Unsatisfiable |
 
-The corresponding intervals are Bench `[8.2.0,8.3.0)`, Frappe v16 `[8.3.1,8.4.0)`, and Frappe develop `[8.4.1,8.5.0)`. This is not merely a resolver warning if both projects are requirements of the same Python environment: the specifier ranges are disjoint and a conforming resolver must fail. It is also not evidence of a Bench runtime crash in the isolated topology, where the external Bench CLI/tool environment can keep Click 8.2.x while the Bench site's Python environment installs Frappe and its own Click version.
+The corresponding intervals are audited Bench `[8.2.0,8.3.0)`, pinned Frappe v16 snapshot `f33ac3f` `[8.3.1,8.4.0)`, and pinned Frappe develop snapshot `bab93dc` `[8.4.1,8.5.0)`. This is not merely a resolver warning if those exact project snapshots are requirements of the same Python environment: the specifier ranges are disjoint and a conforming resolver must fail. It is also not evidence of a Bench runtime crash in the isolated topology, where the external Bench CLI/tool environment can keep Click 8.2.x while the Bench site's Python environment installs one of the inspected Frappe snapshots and its Click version.
 
-The evidence above is reproducible because it is commit-pinned. It describes those sampled branch-tip snapshots, not future movement of the three branches; a release/CI gate should likewise resolve and record exact SHAs.
+Throughout this F-17 section, “v15,” “v16,” and “develop” mean only the three immutable snapshot SHAs recorded above. The evidence does not describe the branches before or after the 2026-07-21 sampling instant; any later compatibility statement requires newly resolved and recorded SHAs.
 
 ### Minimum follow-up tests
 
 1. Preserve a CLI smoke test (`--help`, `--version`, command registration, completions) across every Click version admitted by Bench.
-2. Add a CI resolver matrix for supported Frappe branches under the actual installation topology.
+2. Add a CI resolver matrix for the three recorded Frappe snapshot SHAs under the actual installation topology; do not label results as moving-branch compatibility.
 3. If co-installation is supported, align Click ranges and run the CLI suite under the common range; if isolation is the contract, document and test that the Bench CLI distribution is not injected into the Frappe app environment.
-4. Before widening to Click 8.3/8.4, test the private `_check_nested_chain` import and `MultiCommandGroup.add_command`; those versions were **NOT TESTED** here.
+4. Before any separately proposed widening to Click 8.3/8.4, gather new Bench runtime evidence for the private `_check_nested_chain` import and `MultiCommandGroup.add_command`; those versions were **NOT TESTED** here, and the pinned Frappe constraint matrix does not establish their Bench runtime compatibility.
 
 ## A1-9 Existing coverage gaps and minimal test ownership
 
@@ -311,7 +313,7 @@ The evidence above is reproducible because it is commit-pinned. It describes tho
 | F-08 | `bench/tests/test_utils.py:13-29` covers one HTTPS case; lines 102-105 cover one unusual SSH-port spelling. | Parameterized URL grammar table in `bench/tests/test_utils.py` or a focused parser test module. |
 | F-14 | `bench/tests/test_utils.py:47-100` creates only a branch-attached Git repository. | Temporary Git branch/tag/commit-pin cases for metadata, state, preflight, pull, and reset. |
 | F-16 | No direct `get_installed_apps` matching test found. | Pure freeze-output parser/name canonicalization table; no real environment mutation. |
-| F-17 | Completion tests exercise the installed Click version only. | Click-version CLI matrix plus cross-repository resolver smoke tests scoped to supported topology. |
+| F-17 | Completion tests exercise the installed Click version only. | Click-version CLI matrix plus resolver smoke tests against the three pinned Frappe SHAs in A1-8; compatibility with any later branch state requires newly pinned evidence. |
 
 ## A1-10 Production and remediation file ownership
 
@@ -354,7 +356,7 @@ All commands below ran from the assigned worktree unless a temporary directory i
 | `/Users/mac/dev/frappe-bench/.orchestration/venv/bin/bench --version` | 0 | `5.0.0-dev` |
 | `PYTHONDONTWRITEBYTECODE=1 /Users/mac/dev/frappe-bench/.orchestration/venv/bin/pytest -q -p no:cacheprovider bench/tests/test_completions.py` | 0 | `17 passed, 27 subtests passed in 3.79s` |
 | `PYTHONDONTWRITEBYTECODE=1 /Users/mac/dev/frappe-bench/.orchestration/venv/bin/pytest -q -p no:cacheprovider bench/tests/test_utils.py::TestUtils::test_app_utils bench/tests/test_utils.py::TestUtils::test_ssh_ports` | 0 | `2 passed in 0.07s`; confirms the narrow existing URL cases still pass |
-| `curl -s https://api.github.com/repos/frappe/frappe/git/ref/heads/<branch>` for `version-15`, `version-16`, and `develop` | 0 | resolved the three branch tips to the immutable SHAs in A1-8 |
+| `curl -s https://api.github.com/repos/frappe/frappe/git/ref/heads/<branch>` for `version-15`, `version-16`, and `develop` | 0 | sampled the 2026-07-21 branch tips and resolved them to the three immutable SHAs in A1-8 |
 | `curl -s https://raw.githubusercontent.com/frappe/frappe/<sha>/pyproject.toml` for the three A1-8 SHAs | 0 | verified the pinned Click constraints directly from official repository content |
 | `git --version` | 0 | `git version 2.50.1 (Apple Git-155)` |
 | `uname -srm` | 0 | `Darwin 25.5.0 arm64` |
@@ -368,14 +370,14 @@ Two F-14 harness corrections are not product conclusions: the first direct-API a
 2. **NOT TESTED:** real clone/install through every F-08 URL on external servers. Parsing is directly exercised, but network clone authentication and server behavior are outside this audit.
 3. **NOT TESTED:** Linux, Windows, and non-Apple Git. The parser/matcher defects are pure Python; the temporary Git update matrix ran only on the environment recorded above.
 4. **NOT TESTED:** Click 8.3.x/8.4.x executing Bench. Those releases are outside the audited Bench constraint. Do not infer runtime compatibility from the PEP 440 intersection table.
-5. **NOT TESTED:** a full same-environment package installation of the sampled Frappe v16/develop snapshots plus Bench. The disjoint constraints prove resolver unsatisfiability, but no network resolver operation was attempted.
+5. **NOT TESTED:** a full same-environment package installation of pinned Frappe snapshots `f33ac3f`/`bab93dc` plus audited Bench snapshot `6dbfd02`. Their disjoint constraints prove resolver unsatisfiability, but no network resolver operation was attempted.
 6. **INSUFFICIENT EVIDENCE / policy required:** whether `bench update` should skip immutable pins, refresh a tag object without moving the checkout, or require an explicit switch. Current behavior supports none of these cleanly.
 7. **INSUFFICIENT EVIDENCE:** arbitrary app-folder to Python-distribution aliases for F-16. PEP 503 normalization handles punctuation/case, not a genuinely different declared project name.
 8. **NOT TESTED:** nested Git namespaces, URL query/fragment handling, percent-encoded paths, IPv6 zone identifiers, and Windows local paths. A structured parser should define these explicitly.
-9. The Frappe snapshots in A1-8 are immutable, but they represent branch tips sampled on the stated date. Future branch-tip constraints and release policy remain outside this audit.
+9. The Frappe snapshots in A1-8 are immutable, but they represent branch tips sampled only on the stated date. Constraints at every other branch state, earlier or later, and release policy remain outside this audit.
 
 ## A1-13 Final assessment
 
 F-07, F-08, F-14, and F-16 are reproducible defects at the audited base. F-07 has the largest compound impact because it combines silent dependency loss, unbounded recursion, duplicate discovery, and incorrect shared-dependency ordering. F-08 breaks metadata and dotted-repository installation across valid Git URL forms. F-14 makes immutable checkouts incompatible with update and loses their identity. F-16 selects the wrong app set from ordinary freeze output.
 
-F-17 needs precise wording: no Click 8.2.1 Bench runtime failure was found, and the local package set/tests pass. The constraint is nevertheless a real hard resolver conflict for same-environment co-installation with the commit-pinned Frappe v16/develop snapshots above. The remediation depends on which installation topology the project promises to support.
+F-17 needs precise wording: no Click 8.2.1 Bench runtime failure was found, and the local package set/tests pass. The constraint is nevertheless a real hard resolver conflict for same-environment co-installation of audited Bench snapshot `6dbfd02` with commit-pinned Frappe snapshots `f33ac3f`/`bab93dc`. No conclusion is made about any other Frappe branch state. The remediation depends on which installation topology the project promises to support.
