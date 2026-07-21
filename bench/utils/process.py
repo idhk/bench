@@ -85,6 +85,8 @@ def _redact_query_like(value: str) -> str:
 	if not value:
 		return value
 	decoded = unquote_plus(value)
+	if ";" in value or ";" in decoded:
+		return REDACTED
 	if "=" not in value:
 		return REDACTED if "=" in decoded else value
 	if (

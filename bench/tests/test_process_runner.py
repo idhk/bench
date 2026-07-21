@@ -220,6 +220,30 @@ def test_redact_argv_fails_safe_for_percent_encoded_query_separators():
 	assert argv == original
 
 
+def test_redact_argv_fails_closed_for_raw_and_encoded_semicolon_components():
+	argv = [
+		"tool",
+		"https://example.invalid/repo?view=summary&token=STANDARD_MARKER",
+		"https://example.invalid/repo?view=summary",
+		"https://example.invalid/repo?view=summary;token=RAW_QUERY_MARKER",
+		"https://example.invalid/repo#view=summary;token=RAW_FRAGMENT_MARKER",
+		"https://example.invalid/repo?view=summary%3Btoken=ENCODED_QUERY_MARKER",
+		"https://example.invalid/repo#view=summary%3Btoken=ENCODED_FRAGMENT_MARKER",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"https://example.invalid/repo?view=summary&token=<redacted>",
+		"https://example.invalid/repo?view=summary",
+		"https://example.invalid/repo?<redacted>",
+		"https://example.invalid/repo#<redacted>",
+		"https://example.invalid/repo?<redacted>",
+		"https://example.invalid/repo#<redacted>",
+	]
+	assert argv == original
+
+
 @pytest.mark.parametrize(
 	("url", "expected"),
 	[
@@ -566,6 +590,39 @@ def test_run_checked_hides_marker_for_camel_sensitive_option(
 	assert marker not in rendered
 	assert "<redacted>" in rendered
 	assert failure.value.cmd[-1] == "<redacted>"
+	assert argv == original
+
+
+def test_run_checked_hides_marker_in_encoded_semicolon_query(
+	tmp_path, caplog, capsys
+):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "SEMICOLON_QUERY_LOG_SECRET"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(8)",
+		f"https://example.invalid/repo?view=summary%3Btoken={marker}",
+	]
+	original = argv.copy()
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.cmd[-1] == "https://example.invalid/repo?<redacted>"
 	assert argv == original
 
 
