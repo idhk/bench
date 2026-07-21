@@ -254,11 +254,37 @@ def get_app_name_from_setup(contents: str) -> str | None:
 						return kwarg.value.value
 
 
-def get_app_name(bench_path: str, folder_name: str) -> str:
+def get_app_name(
+	bench_path: str,
+	folder_name: str,
+	*,
+	bench_apps=None,
+	token=None,
+) -> str:
 	"""Retrieves `name` attribute of app - equivalent to distribution name
 	of python package. Fetches from pyproject.toml, setup.cfg or setup.py
 	whichever defines it in that order.
 	"""
+	if token is not None and bench_apps is None:
+		raise TypeError("bench_apps is required when borrowing a mutation token")
+	if bench_apps is None:
+		from bench.bench import Bench
+
+		bench_apps = Bench(bench_path).apps
+	if os.path.abspath(os.fspath(bench_apps.bench.name)) != os.path.abspath(
+		os.fspath(bench_path)
+	):
+		raise ValueError("bench_path must identify the supplied BenchApps")
+	if token is None:
+		with bench_apps.mutation() as owned_token:
+			return get_app_name(
+				bench_path,
+				folder_name,
+				bench_apps=bench_apps,
+				token=owned_token,
+			)
+	bench_apps.validate_mutation_token(token=token)
+
 	app_name = None
 	apps_path = os.path.join(os.path.abspath(bench_path), "apps")
 
@@ -287,12 +313,13 @@ def get_app_name(bench_path: str, folder_name: str) -> str:
 
 	if not app_name:
 		raise AppInstallationError(
-            "Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
-        )
-
+			"Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
+		)
 
 	if app_name and folder_name != app_name:
+		bench_apps.validate_mutation_token(token=token)
 		os.rename(os.path.join(apps_path, folder_name), os.path.join(apps_path, app_name))
+		bench_apps.validate_mutation_token(token=token)
 		return app_name
 
 	return folder_name

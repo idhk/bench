@@ -62,7 +62,13 @@ def test_install_resolved_deps_uses_argv_for_git_metadata(
 		if from_state
 		else {}
 	)
-	bench = SimpleNamespace(apps=SimpleNamespace(states=states))
+	token = object()
+	bench = SimpleNamespace(
+		apps=SimpleNamespace(
+			states=states,
+			validate_mutation_token=lambda **kwargs: kwargs["token"] is token,
+		)
+	)
 	resolved_app = SimpleNamespace(
 		tag=None,
 		name="demo",
@@ -93,6 +99,7 @@ def test_install_resolved_deps_uses_argv_for_git_metadata(
 		bench,
 		{"demo": resolved_app},
 		bench_path=str(tmp_path / "bench with spaces"),
+		token=token,
 	)
 
 	expected = []

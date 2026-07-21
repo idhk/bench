@@ -186,28 +186,33 @@ class App(AppMeta):
 		super().__init__(name, branch, *args, **kwargs)
 
 	@step(title="Fetching App {repo}", success="App {repo} Fetched")
-	def get(self):
-		branch = f"--branch {self.tag}" if self.tag else ""
-		shallow = "--depth 1" if self.bench.shallow_clone else ""
+	def get(self, *, token):
+		self.bench.apps.validate_mutation_token(token=token)
 
 		if not self.soft_link:
-			cmd = "git clone"
-			args = f"{self.url} {branch} {shallow} --origin upstream"
+			argv = ["git", "clone"]
+			if self.tag:
+				argv.extend(["--branch", self.tag])
+			if self.bench.shallow_clone:
+				argv.extend(["--depth", "1"])
+			argv.extend(["--origin", "upstream", "--", self.url])
 		else:
-			cmd = "ln -s"
-			args = f"{self.name}"
+			argv = ["ln", "-s", "--", self.name]
 
 		fetch_txt = f"Getting {self.repo}"
 		click.secho(fetch_txt, fg="yellow")
 		logger.log(fetch_txt)
 
-		self.bench.run(
-			f"{cmd} {args}",
+		run_checked(
+			argv,
 			cwd=os.path.join(self.bench.name, "apps"),
+			display=True,
 		)
+		self.bench.apps.validate_mutation_token(token=token)
 
 	@step(title="Archiving App {repo}", success="App {repo} Archived")
-	def remove(self, no_backup: bool = False):
+	def remove(self, no_backup: bool = False, *, token):
+		self.bench.apps.validate_mutation_token(token=token)
 		active_app_path = os.path.join("apps", self.app_name)
 
 		if no_backup:
@@ -228,6 +233,7 @@ class App(AppMeta):
 
 		self.from_apps = False
 		self.on_disk = False
+		self.bench.apps.validate_mutation_token(token=token)
 
 	@step(title="Installing App {repo}", success="App {repo} Installed")
 	def install(
@@ -238,14 +244,34 @@ class App(AppMeta):
 		restart_bench=True,
 		ignore_resolution=False,
 		using_cached=False,
+		*,
+		token=None,
 	):
 		import bench.cli
 		from bench.utils.app import get_app_name
 
+		if token is None:
+			with self.bench.apps.mutation() as owned_token:
+				return self.install(
+					skip_assets=skip_assets,
+					verbose=verbose,
+					resolved=resolved,
+					restart_bench=restart_bench,
+					ignore_resolution=ignore_resolution,
+					using_cached=using_cached,
+					token=owned_token,
+				)
+		self.bench.apps.validate_mutation_token(token=token)
+
 		self.validate_app_dependencies()
 
 		verbose = bench.cli.verbose or verbose
-		app_name = get_app_name(self.bench.name, self.app_name)
+		app_name = get_app_name(
+			self.bench.name,
+			self.app_name,
+			bench_apps=self.bench.apps,
+			token=token,
+		)
 		if not resolved and self.app_name != "frappe" and not ignore_resolution:
 			click.secho(
 				f"Ignoring dependencies of {self.name}. To install dependencies use --resolve-deps",
@@ -261,19 +287,23 @@ class App(AppMeta):
 			restart_bench=restart_bench,
 			resolution=self.local_resolution,
 			using_cached=using_cached,
+			bench=self.bench,
+			token=token,
 		)
 
 	@step(title="Cloning and installing {repo}", success="App {repo} Installed")
-	def install_resolved_apps(self, *args, **kwargs):
-		self.get()
-		self.install(*args, **kwargs, resolved=True)
+	def install_resolved_apps(self, *args, token, **kwargs):
+		self.get(token=token)
+		self.install(*args, **kwargs, resolved=True, token=token)
 
 	@step(title="Uninstalling App {repo}", success="App {repo} Uninstalled")
-	def uninstall(self):
+	def uninstall(self, *, token):
+		self.bench.apps.validate_mutation_token(token=token)
 		if use_uv():
 			self.bench.run(f"uv pip uninstall {self.name} --python {self.bench.python}")
 		else:
 			self.bench.run(f"{self.bench.python} -m pip uninstall -y {self.name}")
+		self.bench.apps.validate_mutation_token(token=token)
 
 	def _get_dependencies(self):
 		from bench.utils.app import get_required_deps, required_apps_from_hooks
@@ -290,15 +320,14 @@ class App(AppMeta):
 		except Exception:
 			return []
 
-	def update_app_state(self):
-		from bench.bench import Bench
-
-		bench = Bench(self.bench.name)
-		bench.apps.sync(
+	def update_app_state(self, *, token):
+		self.bench.apps.validate_mutation_token(token=token)
+		self.bench.apps.sync(
 			app_dir=self.app_name,
 			app_name=self.name,
 			branch=self.tag,
 			required=self.local_resolution,
+			token=token,
 		)
 
 	def get_pyproject(self) -> Optional[dict]:
@@ -359,7 +388,8 @@ class App(AppMeta):
 
 		return temp_path.with_name(tarfile_name)
 
-	def get_cached(self) -> bool:
+	def get_cached(self, *, token) -> bool:
+		self.bench.apps.validate_mutation_token(token=token)
 		if not self.cache_key:
 			return False
 
@@ -393,6 +423,7 @@ class App(AppMeta):
 				shutil.rmtree(app_path)
 				return False
 
+		self.bench.apps.validate_mutation_token(token=token)
 		return True
 
 	def set_cache(self, compress_artifacts=False) -> bool:
@@ -683,37 +714,36 @@ def get_app(
 	from bench.utils.app import check_existing_dir
 
 	use_cached_app = False
-
-	bench = Bench(bench_path)
+	bench_exists = is_bench_directory(bench_path)
+	metadata_bench = Bench(os.path.abspath(bench_path)) if bench_exists else None
 	app = App(
-		git_url, branch=branch, bench=bench, soft_link=soft_link, cache_key=cache_key
+		git_url,
+		branch=branch,
+		bench=metadata_bench,
+		soft_link=soft_link,
+		cache_key=cache_key,
 	)
-
-	if urlparse(git_url).scheme == "file" and cache_key:
-		if use_cached_app := app.get_cached():
-			git_url = coerce_url_to_name_if_possible(git_url, cache_key)
-			app = App(git_url, branch=branch, bench=bench, soft_link=soft_link, cache_key=cache_key)
-
-	git_url = app.url
 	repo_name = app.repo
 	branch = app.tag
 	bench_setup = False
 	restart_bench = not init_bench
 	frappe_path, frappe_branch = None, None
+	resolution = None
 
 	if resolve_deps:
-		resolution = make_resolution_plan(app, bench)
+		resolution = make_resolution_plan(app, metadata_bench)
 		click.secho("Following apps will be installed", fg="bright_blue")
-		for idx, app in enumerate(reversed(resolution.values()), start=1):
+		for idx, resolved_app in enumerate(reversed(resolution.values()), start=1):
 			print(
-				f"{idx}. {app.name} {f'(required by {app.required_by})' if app.required_by else ''}"
+				f"{idx}. {resolved_app.name} "
+				f"{f'(required by {resolved_app.required_by})' if resolved_app.required_by else ''}"
 			)
 
 		if "frappe" in resolution:
 			# Todo: Make frappe a terminal dependency for all frappe apps.
 			frappe_path, frappe_branch = resolution["frappe"].url, resolution["frappe"].tag
 
-	if not is_bench_directory(bench_path):
+	if not bench_exists:
 		if not init_bench:
 			click.secho(
 				f"{os.path.realpath(bench_path)} is not a valid bench directory. "
@@ -725,13 +755,23 @@ def get_app(
 		from bench.utils.system import init
 
 		bench_path = get_available_folder_name(f"{app.repo}-bench", bench_path)
+		final_bench_path = os.path.abspath(bench_path)
 		init(
-			path=bench_path,
+			path=final_bench_path,
 			frappe_path=frappe_path,
 			frappe_branch=frappe_branch or branch,
 		)
-		os.chdir(bench_path)
+		os.chdir(final_bench_path)
 		bench_setup = True
+	else:
+		final_bench_path = os.path.abspath(bench_path)
+
+	bench_path = final_bench_path
+	bench = Bench(final_bench_path)
+	app.bench = bench
+	if resolution is not None:
+		for resolved_app in resolution.values():
+			resolved_app.bench = bench
 
 	if bench_setup and bench_cli.from_command_line and bench_cli.dynamic_feed:
 		_bench.LOG_BUFFER.append(
@@ -743,51 +783,73 @@ def get_app(
 			}
 		)
 
-	if resolve_deps:
-		install_resolved_deps(
-			bench,
-			resolution,
-			bench_path=bench_path,
-			skip_assets=skip_assets,
-			verbose=verbose,
-		)
-		return
+	with bench.apps.mutation() as token:
+		if urlparse(git_url).scheme == "file" and cache_key:
+			if use_cached_app := app.get_cached(token=token):
+				git_url = coerce_url_to_name_if_possible(git_url, cache_key)
+				app = App(
+					git_url,
+					branch=branch,
+					bench=bench,
+					soft_link=soft_link,
+					cache_key=cache_key,
+				)
+				repo_name = app.repo
 
-	if use_cached_app:
-		app.install(
-			verbose=verbose,
-			skip_assets=skip_assets,
-			restart_bench=restart_bench,
-			using_cached=True,
-		)
-		return
+		if resolve_deps:
+			install_resolved_deps(
+				bench,
+				resolution,
+				bench_path=bench_path,
+				skip_assets=skip_assets,
+				verbose=verbose,
+				token=token,
+			)
+			return
 
-	dir_already_exists, cloned_path = check_existing_dir(bench_path, repo_name)
-	to_clone = not dir_already_exists
+		if use_cached_app:
+			app.install(
+				verbose=verbose,
+				skip_assets=skip_assets,
+				restart_bench=restart_bench,
+				using_cached=True,
+				token=token,
+			)
+			return
 
-	# application directory already exists
-	# prompt user to overwrite it
-	if dir_already_exists and (
-		overwrite
-		or click.confirm(
-			f"A directory for the application '{repo_name}' already exists. "
-			"Do you want to continue and overwrite it?"
-		)
-	):
-		app.remove()
-		to_clone = True
+		dir_already_exists, _cloned_path = check_existing_dir(bench_path, repo_name)
+		to_clone = not dir_already_exists
 
-	if to_clone:
-		app.get()
+		# application directory already exists
+		# prompt user to overwrite it
+		if dir_already_exists and (
+			overwrite
+			or click.confirm(
+				f"A directory for the application '{repo_name}' already exists. "
+				"Do you want to continue and overwrite it?"
+			)
+		):
+			app.remove(token=token)
+			to_clone = True
 
-	if (
-		to_clone
-		or overwrite
-		or click.confirm("Do you want to reinstall the existing application?")
-	):
-		app.install(verbose=verbose, skip_assets=skip_assets, restart_bench=restart_bench)
+		if to_clone:
+			app.get(token=token)
 
-	app.set_cache(compress_artifacts)
+		if (
+			to_clone
+			or overwrite
+			or click.confirm("Do you want to reinstall the existing application?")
+		):
+			app.install(
+				verbose=verbose,
+				skip_assets=skip_assets,
+				restart_bench=restart_bench,
+				token=token,
+			)
+
+		bench.apps.validate_mutation_token(token=token)
+		app.set_cache(compress_artifacts)
+		bench.apps.validate_mutation_token(token=token)
 
 
 def install_resolved_deps(
@@ -796,8 +858,12 @@ def install_resolved_deps(
 	bench_path=".",
 	skip_assets=False,
 	verbose=False,
+	*,
+	token,
 ):
 	from bench.utils.app import check_existing_dir
+
+	bench.apps.validate_mutation_token(token=token)
 
 	if "frappe" in resolution:
 		# Terminal dependency
@@ -854,7 +920,7 @@ def install_resolved_deps(
 				f"{prefix}ompatible version of {repo_name} is already installed",
 				fg="green" if is_compatible else "red",
 			)
-			app.update_app_state()
+			app.update_app_state(token=token)
 			if click.confirm(
 				f"Do you wish to clone and install the already installed {prefix}ompatible app"
 			):
@@ -862,7 +928,11 @@ def install_resolved_deps(
 				shutil.rmtree(path_to_app)
 			else:
 				continue
-		app.install_resolved_apps(skip_assets=skip_assets, verbose=verbose)
+		app.install_resolved_apps(
+			skip_assets=skip_assets,
+			verbose=verbose,
+			token=token,
+		)
 
 
 def new_app(app, no_git=None, bench_path="."):
@@ -904,10 +974,39 @@ def install_app(
 	skip_assets=False,
 	resolution=UNSET_ARG,
 	using_cached=False,
+	*,
+	bench=None,
+	token=None,
 ):
 	import bench.cli as bench_cli
 	from bench.bench import Bench
 	from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
+
+	if token is not None and bench is None:
+		raise TypeError("bench is required when borrowing a mutation token")
+	if bench is None:
+		bench = Bench(bench_path)
+	elif os.path.abspath(os.fspath(bench.name)) != os.path.abspath(
+		os.fspath(bench_path)
+	):
+		raise ValueError("bench_path must identify the supplied Bench")
+
+	if token is None:
+		with bench.apps.mutation() as owned_token:
+			return install_app(
+				app,
+				tag=tag,
+				bench_path=bench_path,
+				verbose=verbose,
+				no_cache=no_cache,
+				restart_bench=restart_bench,
+				skip_assets=skip_assets,
+				resolution=resolution,
+				using_cached=using_cached,
+				bench=bench,
+				token=owned_token,
+			)
+	bench.apps.validate_mutation_token(token=token)
 
 	install_text = f"Installing {app}"
 	click.secho(install_text, fg="yellow")
@@ -916,7 +1015,6 @@ def install_app(
 	if resolution == UNSET_ARG:
 		resolution = []
 
-	bench = Bench(bench_path)
 	conf = bench.conf
 
 	verbose = bench_cli.verbose or verbose
@@ -969,7 +1067,14 @@ def install_app(
 			yarn_install += " --verbose"
 		bench.run(yarn_install, cwd=app_path)
 
-	bench.apps.sync(app_name=app, required=resolution, branch=tag, app_dir=app_path)
+	bench.apps.validate_mutation_token(token=token)
+	bench.apps.sync(
+		app_name=app,
+		required=resolution,
+		branch=tag,
+		app_dir=app_path,
+		token=token,
+	)
 
 	if not skip_assets:
 		build_assets(bench_path=bench_path, app=app, using_cached=using_cached)
