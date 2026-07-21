@@ -55,6 +55,25 @@ def _invoke_with_failure(monkeypatch, target: Path, failing_init, *, answer="y\n
     return failure, result
 
 
+def _invoke_with_system_exit(
+    monkeypatch, target: Path, failing_init, code, *, answer="y\n"
+):
+    failure = SystemExit(code)
+
+    def raise_failure(path, **_kwargs):
+        failing_init(Path(path))
+        raise failure
+
+    monkeypatch.setattr("bench.utils.system.init", raise_failure)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input=answer,
+    )
+    return failure, result
+
+
 def _assert_note_or_output(failure, result, text):
     notes = getattr(failure, "__notes__", ())
     assert any(text in note for note in notes) or text in result.output
@@ -139,6 +158,70 @@ def test_new_nested_root_rollback_removes_owned_parent_directories(
     assert not target.exists()
     assert not first_parent.exists()
     assert "Removed 2 newly created parent directories" in result.output
+
+
+def test_nonzero_system_exit_rolls_back_new_root_and_preserves_exit_code(
+    tmp_path, monkeypatch
+):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "system-exit-bench"
+    partial = target / "partial.txt"
+
+    def failing_init(actual_target):
+        _write_text(test_root, partial, "partial")
+
+    failure, result = _invoke_with_system_exit(
+        monkeypatch, target, failing_init, 167
+    )
+
+    assert result.exit_code == 167
+    assert result.exception is failure
+    assert failure.code == 167
+    assert not target.exists()
+
+
+def test_nonzero_system_exit_preserves_preexisting_root(tmp_path, monkeypatch):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "existing-system-exit-bench"
+    sentinel = target / "sentinel.txt"
+    created = target / "created-during-init.txt"
+    _mkdir(test_root, target)
+    _write_text(test_root, sentinel, "keep")
+
+    def failing_init(_actual_target):
+        _write_text(test_root, created, "partial")
+
+    failure, result = _invoke_with_system_exit(
+        monkeypatch, target, failing_init, 167
+    )
+
+    assert result.exit_code == 167
+    assert result.exception is failure
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert created.read_text(encoding="utf-8") == "partial"
+    assert "preserving pre-existing Bench directory" in result.output
+
+
+@pytest.mark.parametrize("code", [0, None])
+def test_success_system_exit_is_normalized_to_failure_after_partial_init(
+    tmp_path, monkeypatch, code
+):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / f"zero-system-exit-{code}"
+    partial = target / "partial.txt"
+
+    def failing_init(_actual_target):
+        _write_text(test_root, partial, "partial")
+
+    failure, result = _invoke_with_system_exit(
+        monkeypatch, target, failing_init, code
+    )
+
+    assert result.exit_code == 1
+    assert result.exception is failure
+    assert failure.code == 1
+    assert not target.exists()
+    _assert_note_or_output(failure, result, "normalized to exit code 1")
 
 
 def test_declined_rollback_preserves_partial_state_and_original_failure(

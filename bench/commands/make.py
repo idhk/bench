@@ -119,9 +119,7 @@ def init(
 			dev=dev,
 		)
 		log(f"Bench {path} initialized", level=1)
-	except SystemExit:
-		raise
-	except Exception as initialization_error:
+	except (Exception, SystemExit) as initialization_error:
 		import time
 
 		from bench.utils import get_traceback
@@ -131,6 +129,15 @@ def init(
 				add_note(message)
 			else:  # Python 3.10 has no BaseException.add_note().
 				log(message, level=2)
+
+		if isinstance(initialization_error, SystemExit) and (
+			initialization_error.code is None or initialization_error.code == 0
+		):
+			initialization_error.code = 1
+			record_rollback_note(
+				initialization_error,
+				"Initialization exited before completion; normalized to exit code 1.",
+			)
 
 		# add a sleep here so that the traceback of other processes doesnt overlap with the prompts
 		time.sleep(1)
