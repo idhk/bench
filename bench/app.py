@@ -38,6 +38,7 @@ from bench.utils import (
 	use_uv,
 )
 from bench.utils.bench import build_assets, install_python_dev_dependencies
+from bench.utils.process import run_checked
 from bench.utils.render import step
 
 if typing.TYPE_CHECKING:
@@ -810,33 +811,38 @@ def install_resolved_deps(
 			try:
 				installed_branch = bench.apps.states[repo_name]["resolution"]["branch"].strip()
 			except Exception:
-				installed_branch = (
-					subprocess.check_output(
-						"git rev-parse --abbrev-ref HEAD", shell=True, cwd=path_to_app
-					)
-					.decode("utf-8")
-					.rstrip()
-				)
+				installed_branch = run_checked(
+					["git", "rev-parse", "--abbrev-ref", "HEAD"],
+					capture_output=True,
+					cwd=path_to_app,
+				).stdout.rstrip()
 			try:
 				if app.tag is None:
-					current_remote = (
-						subprocess.check_output(
-							f"git config branch.{installed_branch}.remote", shell=True, cwd=path_to_app
-						)
-						.decode("utf-8")
-						.rstrip()
-					)
+					current_remote = run_checked(
+						[
+							"git",
+							"config",
+							"--get",
+							f"branch.{installed_branch}.remote",
+						],
+						capture_output=True,
+						cwd=path_to_app,
+					).stdout.rstrip()
 
 					default_branch = (
-						subprocess.check_output(
-							f"git symbolic-ref refs/remotes/{current_remote}/HEAD",
-							shell=True,
+						run_checked(
+							[
+								"git",
+								"symbolic-ref",
+								"--",
+								f"refs/remotes/{current_remote}/HEAD",
+							],
+							capture_output=True,
 							cwd=path_to_app,
 						)
-						.decode("utf-8")
-						.rsplit("/")[-1]
+						.stdout.rsplit("/", 1)[-1]
 						.strip()
-					)
+				)
 					is_compatible = default_branch == installed_branch
 				else:
 					is_compatible = installed_branch == app.tag

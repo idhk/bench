@@ -14,11 +14,11 @@ from bench.app import get_repo_dir
 # imports - module imports
 from bench.exceptions import (
 	AppInstallationError,
-	CommandFailedError,
 	InvalidBranchException,
 	InvalidRemoteException,
 	VersionNotFound,
 )
+from bench.utils.process import ProcessExecutionError, run_checked
 
 
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
@@ -144,25 +144,39 @@ def get_upstream_version(app, branch=None, bench_path="."):
 		branch = get_current_branch(app, bench_path=bench_path)
 
 	try:
-		subprocess.call(
-			f"git fetch --depth=1 --no-tags upstream {branch}", shell=True, cwd=repo_dir
+		run_checked(
+			[
+				"git",
+				"fetch",
+				"--depth=1",
+				"--no-tags",
+				"--",
+				"upstream",
+				branch,
+			],
+			cwd=repo_dir,
 		)
-	except CommandFailedError:
-		raise InvalidRemoteException(f"Failed to fetch from remote named upstream for {app}")
+	except ProcessExecutionError:
+		raise InvalidRemoteException(
+			f"Failed to fetch from remote named upstream for {app}"
+		) from None
 
 	try:
-		contents = subprocess.check_output(
-			f"git show upstream/{branch}:{app}/__init__.py",
-			shell=True,
+		contents = run_checked(
+			[
+				"git",
+				"show",
+				"--end-of-options",
+				f"upstream/{branch}:{app}/__init__.py",
+			],
+			capture_output=True,
+			merge_stderr=True,
 			cwd=repo_dir,
-			stderr=subprocess.STDOUT,
-		)
-		contents = contents.decode("utf-8")
-	except subprocess.CalledProcessError as e:
-		if b"Invalid object" in e.output:
+		).stdout
+	except ProcessExecutionError as error:
+		if "Invalid object" in (error.output or ""):
 			return None
-		else:
-			raise
+		raise
 	return get_version_from_string(contents)
 
 
