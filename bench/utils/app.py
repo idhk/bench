@@ -27,6 +27,11 @@ from bench.utils.process import ProcessExecutionError, run_checked
 from bench.utils.paths import SafePath, UnsafePathError
 
 
+_DISTRIBUTION_NAME = re.compile(
+	r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+)
+
+
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
 	upstream_version = get_upstream_version(app=app, branch=branch, bench_path=bench_path)
 
@@ -372,6 +377,12 @@ def get_app_name_from_setup(contents: str) -> str | None:
 						return kwarg.value.value
 
 
+def _validate_distribution_name(value) -> str:
+	if not isinstance(value, str) or _DISTRIBUTION_NAME.fullmatch(value) is None:
+		raise AppInstallationError("App package name is invalid")
+	return value
+
+
 def get_app_name(
 	bench_path: str,
 	folder_name: str,
@@ -429,13 +440,13 @@ def get_app_name(
 	if pyproject:
 		app_name = pyproject.get("project", {}).get("name")
 
-	if not app_name and os.path.exists(config_py_path):
+	if app_name is None and os.path.exists(config_py_path):
 		from setuptools.config import read_configuration
 
 		config = read_configuration(config_py_path)
 		app_name = config.get("metadata", {}).get("name")
 
-	if not app_name:
+	if app_name is None:
 		# retrieve app name from setup.py as fallback
 		with open(setup_py_path, "rb") as f:
 			warnings.warn(
@@ -444,12 +455,13 @@ def get_app_name(
 		)
 			app_name = get_app_name_from_setup(f.read().decode("utf-8"))
 
-	if not app_name:
+	if app_name is None:
 		raise AppInstallationError(
 			"Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
 		)
+	app_name = _validate_distribution_name(app_name)
 
-	if app_name and folder_name != app_name:
+	if folder_name != app_name:
 		destination = SafePath.child_component(
 			apps_root,
 			app_name,

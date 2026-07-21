@@ -8,6 +8,7 @@ import bench.app as app_module
 import bench.bench as bench_module
 from bench.app import App
 from bench.bench import Bench
+from bench.exceptions import AppInstallationError
 from bench.utils.app import get_app_name
 from bench.utils.state import AppsStateTokenError
 
@@ -431,6 +432,104 @@ def test_get_app_name_rename_borrows_the_active_token(tmp_path):
 
 	assert not source.exists()
 	assert (root / "apps" / "distribution-name").is_dir()
+
+
+@pytest.mark.parametrize("manifest", ["pyproject", "setup-py"])
+@pytest.mark.parametrize(
+	"declared_name",
+	[
+		"bad name",
+		"bad\nname",
+		"bad\x01name",
+		"--option=secret-option-marker",
+		"user:secret-credential-marker@example.com",
+		"trailing-",
+		".leading",
+		"éclair",
+	],
+)
+def test_install_rejects_invalid_manifest_name_before_side_effects(
+	tmp_path, monkeypatch, capsys, caplog, manifest, declared_name
+):
+	root = _bench_root(tmp_path)
+	source = root / "apps" / "folder"
+	source.mkdir()
+	if manifest == "pyproject":
+		(source / "pyproject.toml").write_text(
+			f"[project]\nname = {json.dumps(declared_name)}\n",
+			encoding="utf-8",
+		)
+	else:
+		(source / "setup.py").write_text(
+			f"from setuptools import setup\nsetup(name={declared_name!r})\n",
+			encoding="utf-8",
+		)
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__("folder", bench=bench)
+	app.tag = None
+	install_calls = []
+	monkeypatch.setattr(
+		app_module,
+		"install_app",
+		lambda **kwargs: install_calls.append(kwargs),
+	)
+	caplog.set_level(logging.DEBUG, logger=app_module.logger.name)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert source.resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		with pytest.raises(
+			AppInstallationError, match="App package name is invalid"
+		) as error:
+			app.install(token=token, restart_bench=False)
+
+	captured = capsys.readouterr()
+	rendered = captured.out + captured.err + caplog.text
+	assert declared_name not in str(error.value)
+	assert declared_name not in rendered
+	assert "secret-option-marker" not in rendered
+	assert "secret-credential-marker" not in rendered
+	assert source.is_dir()
+	assert sorted(path.name for path in (root / "apps").iterdir()) == ["folder"]
+	assert install_calls == []
+	assert not (root / "sites" / "apps.txt").exists()
+	assert not (root / "sites" / "apps.json").exists()
+
+
+@pytest.mark.parametrize("manifest", ["pyproject", "setup-py"])
+def test_install_accepts_supported_manifest_name(tmp_path, monkeypatch, manifest):
+	root = _bench_root(tmp_path)
+	source = root / "apps" / "folder"
+	source.mkdir()
+	declared_name = "Demo.app_name-2"
+	if manifest == "pyproject":
+		(source / "pyproject.toml").write_text(
+			f"[project]\nname = {json.dumps(declared_name)}\n",
+			encoding="utf-8",
+		)
+	else:
+		(source / "setup.py").write_text(
+			f"from setuptools import setup\nsetup(name={declared_name!r})\n",
+			encoding="utf-8",
+		)
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__("folder", bench=bench)
+	app.tag = None
+	install_calls = []
+	monkeypatch.setattr(
+		app_module,
+		"install_app",
+		lambda **kwargs: install_calls.append(kwargs),
+	)
+	print(f"temporary test root: {tmp_path.resolve()}")
+	assert source.resolve().is_relative_to(tmp_path.resolve())
+
+	with bench.apps.mutation() as token:
+		app.install(token=token, restart_bench=False)
+
+	assert not source.exists()
+	assert (root / "apps" / declared_name).is_dir()
+	assert [call["app"] for call in install_calls] == [declared_name]
 
 
 def test_get_app_holds_one_final_bench_token_for_nested_mutations(

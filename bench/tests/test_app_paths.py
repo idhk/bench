@@ -9,6 +9,7 @@ import pytest
 import bench.app as app_module
 from bench.app import App
 from bench.bench import Bench
+from bench.exceptions import AppInstallationError
 from bench.utils.app import check_existing_dir, get_app_name
 from bench.utils.paths import SymlinkPathError, UnsafePathError
 from bench.utils.state import AppsStateReadError
@@ -553,7 +554,9 @@ def test_get_app_name_rejects_declared_name_that_escapes_apps(tmp_path):
 	_assert_tmp_target(tmp_path, root / "outside")
 
 	with bench.apps.mutation() as token:
-		with pytest.raises(UnsafePathError, match="one path component"):
+		with pytest.raises(
+			AppInstallationError, match="App package name is invalid"
+		) as error:
 			get_app_name(
 				str(root),
 				"folder",
@@ -561,6 +564,7 @@ def test_get_app_name_rejects_declared_name_that_escapes_apps(tmp_path):
 				token=token,
 			)
 
+	assert "../outside" not in str(error.value)
 	assert source.is_dir()
 	assert not (root / "outside").exists()
 
