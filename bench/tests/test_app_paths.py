@@ -293,6 +293,94 @@ def test_get_cached_rejects_archive_that_would_overwrite_sibling(
 	assert (sibling / "sentinel").read_text(encoding="utf-8") == "preserve"
 
 
+def test_get_cached_rejects_non_directory_app_root_before_writing(
+	tmp_path, monkeypatch
+):
+	root = _make_bench(tmp_path / "bench")
+	existing = root / "apps" / "demo"
+	existing.mkdir()
+	(existing / "sentinel").write_text("original", encoding="utf-8")
+	cache_path = tmp_path / "demo.tar"
+	payload = b"not a directory"
+	with tarfile.open(cache_path, "w") as archive:
+		root_file = tarfile.TarInfo("demo")
+		root_file.size = len(payload)
+		root_file.mode = 0o644
+		archive.addfile(root_file, io.BytesIO(payload))
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	_assert_tmp_target(tmp_path, existing)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert existing.is_dir()
+	assert (existing / "sentinel").read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize("limit", ["count", "size"])
+def test_get_cached_rejects_resource_limit_before_deleting_existing_app(
+	tmp_path, monkeypatch, limit
+):
+	root = _make_bench(tmp_path / "bench")
+	existing = root / "apps" / "demo"
+	existing.mkdir()
+	(existing / "sentinel").write_text("original", encoding="utf-8")
+	cache_path = tmp_path / "demo.tar"
+	cache_path.write_bytes(b"archive placeholder")
+	member = tarfile.TarInfo("demo/payload")
+	if limit == "count":
+		monkeypatch.setattr(app_module, "_APP_CACHE_MEMBER_COUNT_LIMIT", 1)
+		members = [member, member]
+	else:
+		monkeypatch.setattr(app_module, "_APP_CACHE_MEMBER_SIZE_LIMIT", 1)
+		member.size = 2
+		members = [member]
+
+	class LimitArchive:
+		def __init__(self):
+			self.extract_called = False
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *_args):
+			return False
+
+		def getmembers(self):
+			return members
+
+		def extractall(self, path, *, members, filter):
+			self.extract_called = True
+			for archive_member in members:
+				filter(archive_member, path)
+
+	archive = LimitArchive()
+	monkeypatch.setattr(app_module.tarfile, "open", lambda *_args, **_kwargs: archive)
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	_assert_tmp_target(tmp_path, existing)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token) is False
+
+	assert archive.extract_called is False
+	assert existing.is_dir()
+	assert (existing / "sentinel").read_text(encoding="utf-8") == "original"
+
+
 @pytest.mark.parametrize(
 	("link_type", "link_target"),
 	[

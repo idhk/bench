@@ -72,6 +72,9 @@ _DISABLED_GIT_TRACE_ENV = {
 	"GIT_TRACE_SHALLOW",
 }
 
+_APP_CACHE_MEMBER_COUNT_LIMIT = 150_000
+_APP_CACHE_MEMBER_SIZE_LIMIT = 1_000_000_000
+
 
 def _require_directory(path: SafePath) -> SafePath:
 	if path.identity is None or not stat.S_ISDIR(path.identity.mode):
@@ -185,9 +188,21 @@ def _app_cache_member_parts(value: str) -> tuple[str, ...]:
 
 
 def _validate_app_cache_members(members, app_name: str) -> None:
+	member_count = 0
+	total_size = 0
 	for member in members:
+		member_count += 1
+		if member_count > _APP_CACHE_MEMBER_COUNT_LIMIT:
+			raise ValueError("App cache archive exceeds resource limits")
+		if not isinstance(member.size, int) or member.size < 0:
+			raise ValueError("App cache archive has an invalid layout")
+		total_size += member.size
+		if total_size > _APP_CACHE_MEMBER_SIZE_LIMIT:
+			raise ValueError("App cache archive exceeds resource limits")
 		parts = _app_cache_member_parts(member.name)
 		if parts[0] != app_name:
+			raise ValueError("App cache archive has an invalid layout")
+		if len(parts) == 1 and not member.isdir():
 			raise ValueError("App cache archive has an invalid layout")
 		if not (member.issym() or member.islnk()):
 			continue
@@ -211,6 +226,8 @@ def _validate_app_cache_members(members, app_name: str) -> None:
 		target_parts = _app_cache_member_parts(target)
 		if target_parts[0] != app_name:
 			raise ValueError("App cache archive has an invalid layout")
+	if member_count == 0:
+		raise ValueError("App cache archive has an invalid layout")
 
 
 def _file_url_path(value: str) -> str | None:
@@ -789,7 +806,8 @@ class App(AppMeta):
 					f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
 				)
 				extraction_filter = get_app_cache_extract_filter(
-					count_threshold=150_000
+					count_threshold=_APP_CACHE_MEMBER_COUNT_LIMIT,
+					size_threshold=_APP_CACHE_MEMBER_SIZE_LIMIT,
 				)
 				apps_root = _bench_apps_root(self.bench)
 				apps_root.revalidate()
@@ -823,8 +841,11 @@ class App(AppMeta):
 				if failed_app.exists:
 					if failed_app.leaf_is_symlink:
 						failed_app.unlink_leaf()
+					elif stat.S_ISDIR(failed_app.identity.mode):
+						failed_app.remove_tree()
 					else:
-						_require_directory(failed_app).remove_tree()
+						failed_app.revalidate()
+						os.unlink(failed_app.path)
 			return False
 
 		self.bench.apps.validate_mutation_token(token=token)
