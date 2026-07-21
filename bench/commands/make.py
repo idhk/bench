@@ -5,6 +5,7 @@ import math
 import os
 import stat
 import time
+import unicodedata
 from pathlib import Path
 
 # imports - third party imports
@@ -23,6 +24,19 @@ class _InitTargetLockTimeout(TimeoutError):
 	"""Raised when another init transaction owns the target lock too long."""
 
 
+def _validate_windows_path_components(components):
+	for component in components:
+		if component.endswith((".", " ")):
+			raise _UnsafeInitLockError(
+				"Windows init target components must not have a trailing dot or space"
+			)
+
+
+def _is_windows_reparse_point(metadata):
+	reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+	return bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
+
+
 def _canonical_init_target(path):
 	if isinstance(path, bytes):
 		raise TypeError("Bench path must be text or a path-like object")
@@ -31,7 +45,10 @@ def _canonical_init_target(path):
 		raise TypeError("Bench path must resolve to text")
 	if "\0" in value:
 		raise ValueError("Bench path must not contain NUL")
-	return Path(os.path.abspath(value))
+	target = Path(os.path.abspath(value))
+	if os.name == "nt":
+		_validate_windows_path_components(target.parts[1:])
+	return target
 
 
 def _real_existing_ancestors(path):
@@ -50,7 +67,9 @@ def _real_existing_ancestors(path):
 			metadata = current.lstat()
 		except FileNotFoundError:
 			break
-		if stat.S_ISLNK(metadata.st_mode):
+		if stat.S_ISLNK(metadata.st_mode) or (
+			os.name == "nt" and _is_windows_reparse_point(metadata)
+		):
 			from bench.utils.paths import SymlinkPathError
 
 			raise SymlinkPathError(f"symlink path component is not allowed: {current}")
@@ -80,7 +99,10 @@ class _InitTargetLock:
 			raise ValueError("init lock timeout must be finite and non-negative")
 
 		self.target_path = _canonical_init_target(target)
-		digest_input = os.path.normcase(os.fspath(self.target_path)).encode(
+		digest_key = unicodedata.normalize(
+			"NFC", os.path.realpath(self.target_path)
+		).casefold()
+		digest_input = digest_key.encode(
 			"utf-8", errors="surrogateescape"
 		)
 		self.digest = hashlib.sha256(digest_input).hexdigest()
@@ -92,7 +114,11 @@ class _InitTargetLock:
 	@staticmethod
 	def _directory_snapshot(path):
 		metadata = path.lstat()
-		if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+		if (
+			stat.S_ISLNK(metadata.st_mode)
+			or (os.name == "nt" and _is_windows_reparse_point(metadata))
+			or not stat.S_ISDIR(metadata.st_mode)
+		):
 			raise _UnsafeInitLockError("init lock parent must be a real directory")
 		return metadata.st_dev, metadata.st_ino
 
@@ -102,7 +128,11 @@ class _InitTargetLock:
 			metadata = path.lstat()
 		except FileNotFoundError:
 			return None
-		if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+		if (
+			stat.S_ISLNK(metadata.st_mode)
+			or (os.name == "nt" and _is_windows_reparse_point(metadata))
+			or not stat.S_ISREG(metadata.st_mode)
+		):
 			raise _UnsafeInitLockError(
 				"init transaction lock must be a stable regular file"
 			)
@@ -211,7 +241,36 @@ class _InitTargetLock:
 			os.close(file_descriptor)
 			raise
 		self._file_descriptor = file_descriptor
+		try:
+			self.revalidate()
+		except BaseException:
+			self._file_descriptor = None
+			os.close(file_descriptor)
+			raise
 		return self
+
+	def revalidate(self):
+		if self._file_descriptor is None:
+			raise RuntimeError("init transaction lock is not acquired")
+		existing_ancestors = _real_existing_ancestors(self.lock_path.parent)
+		if existing_ancestors[-1] != self.lock_path.parent:
+			raise _UnsafeInitLockError("init lock parent is no longer reachable")
+		if self._directory_snapshot(self.lock_path.parent) != self._directory_identity:
+			raise _UnsafeInitLockError("init lock parent identity changed")
+
+		path_metadata = self._validate_lock_leaf(self.lock_path)
+		descriptor_metadata = os.fstat(self._file_descriptor)
+		if (
+			path_metadata is None
+			or not stat.S_ISREG(descriptor_metadata.st_mode)
+			or (descriptor_metadata.st_dev, descriptor_metadata.st_ino)
+			!= (path_metadata.st_dev, path_metadata.st_ino)
+		):
+			raise _UnsafeInitLockError("init transaction lock identity changed")
+		if self._existing_lock_paths() != [self.lock_path]:
+			raise _AmbiguousInitLockError(
+				"multiple persistent init transaction locks exist for one target"
+			)
 
 	def release(self):
 		if self._file_descriptor is None:
@@ -313,6 +372,7 @@ def init(
 
 		try:
 			# The transaction lock must be held before this first existence check.
+			transaction_lock.revalidate()
 			root_existed_before = os.path.lexists(target_path)
 
 			if not ignore_exist and root_existed_before:
@@ -335,6 +395,7 @@ def init(
 						missing_parent, must_exist=False
 					)
 					parent_target.revalidate()
+					transaction_lock.revalidate()
 					os.mkdir(parent_target.path)
 					state_changed = True
 					created_parent_directories.append(
@@ -347,11 +408,13 @@ def init(
 			if not root_existed_before:
 				# Exclusive mkdir plus the retained inode proves root ownership.
 				target.revalidate()
+				transaction_lock.revalidate()
 				os.mkdir(target.path)
 				state_changed = True
 				target = SafePath.root_argument(target.path)
 				created_root = target
 
+			transaction_lock.revalidate()
 			initialization_entered = True
 			init(
 				os.fspath(target.path),
@@ -369,6 +432,7 @@ def init(
 				verbose=verbose,
 				dev=dev,
 			)
+			transaction_lock.revalidate()
 			log(f"Bench {path} initialized", level=1)
 		except (Exception, SystemExit) as initialization_error:
 			from bench.utils import get_traceback
@@ -411,7 +475,23 @@ def init(
 				confirmation_failed = True
 
 			if rollback_requested:
-				if root_existed_before and initialization_entered:
+				rollback_lock_valid = True
+				try:
+					transaction_lock.revalidate()
+				except Exception as rollback_error:
+					rollback_lock_valid = False
+					record_rollback_note(
+						initialization_error,
+						f"Rollback incomplete because the transaction lock changed: {rollback_error}",
+					)
+					log(
+						f'Rollback incomplete: preserving partial state at "{target_path}" because the transaction lock changed.',
+						level=2,
+					)
+
+				if not rollback_lock_valid:
+					pass
+				elif root_existed_before and initialization_entered:
 					try:
 						target.revalidate()
 					except Exception as rollback_error:
@@ -434,6 +514,7 @@ def init(
 					can_remove_parents = True
 					if created_root is not None:
 						try:
+							transaction_lock.revalidate()
 							log(
 								f'Removing newly created Bench directory "{created_root.path}"'
 							)
@@ -451,6 +532,7 @@ def init(
 						for parent_target in reversed(created_parent_directories):
 							try:
 								parent_target.revalidate()
+								transaction_lock.revalidate()
 								os.rmdir(parent_target.path)
 								removed_entries += 1
 							except Exception as rollback_error:

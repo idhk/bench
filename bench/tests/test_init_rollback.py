@@ -1,10 +1,14 @@
 import os
+import stat
+import unicodedata
 from multiprocessing import get_context
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
+import bench.commands.make as make_commands
 from bench.commands.make import (
     _AmbiguousInitLockError,
     _InitTargetLock,
@@ -145,6 +149,58 @@ def test_init_target_lock_uses_persistent_digest_inode(tmp_path):
     )
 
 
+def test_samefile_case_aliases_share_lock_and_timeout_without_mutation(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    canonical_parent = test_root / "CaseAliasParent"
+    alias_parent = test_root / "casealiasparent"
+    _mkdir(test_root, canonical_parent)
+    try:
+        aliases_same_parent = os.path.samefile(canonical_parent, alias_parent)
+    except FileNotFoundError:
+        pytest.skip("temporary filesystem is case-sensitive")
+    if not aliases_same_parent:
+        pytest.skip("temporary filesystem is case-sensitive")
+
+    canonical_target = canonical_parent / "BenchTarget"
+    alias_target = alias_parent / "benchtarget"
+    owner = _InitTargetLock(canonical_target)
+
+    with owner:
+        contender = _InitTargetLock(alias_target, timeout=0)
+        assert os.path.samefile(owner.lock_path, contender.lock_path)
+        with pytest.raises(_InitTargetLockTimeout):
+            contender.acquire()
+
+    assert not os.path.lexists(canonical_target)
+    assert not os.path.lexists(alias_target)
+
+
+def test_unicode_normalization_aliases_share_lock_name(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    composed = unicodedata.normalize("NFC", "café-bench")
+    decomposed = unicodedata.normalize("NFD", composed)
+    assert composed != decomposed
+
+    composed_lock = _InitTargetLock(test_root / composed)
+    decomposed_lock = _InitTargetLock(test_root / decomposed)
+
+    assert composed_lock.lock_name == decomposed_lock.lock_name
+    assert composed_lock.lock_path == decomposed_lock.lock_path
+
+
+@pytest.mark.parametrize("component", ["bench.", "bench ", "bench. "])
+def test_windows_target_components_reject_trailing_dot_or_space(component):
+    with pytest.raises(_UnsafeInitLockError, match="trailing dot or space"):
+        make_commands._validate_windows_path_components(("safe", component))
+
+
+def test_windows_reparse_metadata_is_rejected():
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    metadata = SimpleNamespace(st_file_attributes=reparse_flag)
+
+    assert make_commands._is_windows_reparse_point(metadata)
+
+
 def test_init_target_lock_times_out_without_entering_target(tmp_path):
     test_root = tmp_path.resolve(strict=True)
     target = test_root / "contended-target"
@@ -201,6 +257,93 @@ def test_init_target_lock_rejects_multiple_persistent_inodes(tmp_path):
 
     with pytest.raises(_AmbiguousInitLockError, match="multiple persistent"):
         _InitTargetLock(target)
+
+
+def test_init_target_lock_revalidate_rejects_replaced_inode(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "revalidated-target"
+    lock = _InitTargetLock(target)
+
+    with lock:
+        _assert_test_owned(test_root, lock.lock_path, strict=True)
+        lock.lock_path.unlink()
+        _write_text(test_root, lock.lock_path, "replacement")
+        with pytest.raises(_UnsafeInitLockError, match="identity"):
+            lock.revalidate()
+
+    assert not target.exists()
+
+
+def test_init_target_lock_revalidate_rejects_new_ambiguous_inode(tmp_path):
+    test_root = tmp_path.resolve(strict=True)
+    outer_parent = test_root / "revalidate-outer"
+    inner_parent = outer_parent / "revalidate-inner"
+    target = inner_parent / "bench"
+    lock = _InitTargetLock(target)
+
+    with lock:
+        _mkdir(test_root, outer_parent)
+        _mkdir(test_root, inner_parent)
+        _write_text(test_root, inner_parent / lock.lock_name, "ambiguous")
+        with pytest.raises(_AmbiguousInitLockError, match="multiple persistent"):
+            lock.revalidate()
+
+
+def test_replaced_lock_before_first_existence_check_prevents_target_mutation(
+    tmp_path, monkeypatch
+):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "precheck-lock-replacement-target"
+    _assert_test_owned(test_root, target, strict=False)
+    original_acquire = _InitTargetLock.acquire
+    init_calls = []
+
+    def acquire_then_replace(lock):
+        acquired = original_acquire(lock)
+        _assert_test_owned(test_root, lock.lock_path, strict=True)
+        lock.lock_path.unlink()
+        _write_text(test_root, lock.lock_path, "replacement")
+        return acquired
+
+    monkeypatch.setattr(_InitTargetLock, "acquire", acquire_then_replace)
+    monkeypatch.setattr(
+        "bench.utils.system.init", lambda *_args, **_kwargs: init_calls.append(1)
+    )
+
+    result = CliRunner().invoke(init_command, ["--ignore-exist", str(target)])
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, _UnsafeInitLockError)
+    assert init_calls == []
+    assert not os.path.lexists(target)
+
+
+def test_replaced_lock_before_rollback_preserves_owned_empty_root(
+    tmp_path, monkeypatch
+):
+    test_root = tmp_path.resolve(strict=True)
+    target = test_root / "rollback-lock-replacement-target"
+    probe = _InitTargetLock(target)
+    failure = RuntimeError("controlled initialization failure")
+
+    def replace_lock_and_fail(_actual_target, **_kwargs):
+        _assert_test_owned(test_root, probe.lock_path, strict=True)
+        probe.lock_path.unlink()
+        _write_text(test_root, probe.lock_path, "replacement")
+        raise failure
+
+    monkeypatch.setattr("bench.utils.system.init", replace_lock_and_fail)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    result = CliRunner().invoke(
+        init_command,
+        ["--ignore-exist", str(target)],
+        input="y\n",
+    )
+
+    assert result.exit_code != 0
+    assert result.exception is failure
+    assert target.is_dir()
+    _assert_note_or_output(failure, result, "transaction lock")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process locking test")
