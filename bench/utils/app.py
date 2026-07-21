@@ -15,6 +15,10 @@ from bench.app import get_repo_dir
 # imports - module imports
 from bench.exceptions import (
 	AppInstallationError,
+	DependencyAuthenticationError,
+	DependencyHTTPError,
+	DependencyParseError,
+	DependencyTransportError,
 	InvalidBranchException,
 	InvalidRemoteException,
 	VersionNotFound,
@@ -199,33 +203,145 @@ def get_current_branch(app, bench_path="."):
 @lru_cache(maxsize=5)
 def get_required_deps(org, name, branch, deps="hooks.py"):
 	import base64
+	import binascii
 
 	import requests
 
 	git_api_url = f"https://api.github.com/repos/{org}/{name}/contents/{name}/{deps}"
 	params = {"ref": branch or "develop"}
-	res = requests.get(url=git_api_url, params=params).json()
-
-	if "message" in res:
-		git_url = (
-			f"https://raw.githubusercontent.com/{org}/{name}/{params['ref']}/{name}/{deps}"
+	transport_failed = False
+	try:
+		response = requests.get(
+			url=git_api_url,
+			params=params,
+			timeout=(5, 30),
 		)
-		return requests.get(git_url).text
+	except requests.RequestException:
+		transport_failed = True
+	if transport_failed:
+		raise DependencyTransportError() from None
 
-	return base64.decodebytes(res["content"].encode()).decode()
+	status_code = response.status_code
+	if (
+		isinstance(status_code, bool)
+		or not isinstance(status_code, int)
+		or not 100 <= status_code <= 599
+	):
+		raise DependencyParseError() from None
+	if status_code in (401, 403):
+		raise DependencyAuthenticationError(status_code) from None
+	if not 200 <= status_code < 300:
+		raise DependencyHTTPError(status_code) from None
+
+	parse_failed = False
+	try:
+		payload = response.json()
+	except (TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+
+	try:
+		if not isinstance(payload, dict) or payload.get("encoding") != "base64":
+			raise ValueError
+		encoded = payload["content"]
+		if not isinstance(encoded, str):
+			raise TypeError
+		compact = "".join(encoded.split()).encode("ascii")
+		contents = base64.b64decode(compact, validate=True).decode("utf-8")
+	except (
+		binascii.Error,
+		KeyError,
+		TypeError,
+		UnicodeError,
+		ValueError,
+	):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+	return contents
 
 
 def required_apps_from_hooks(required_deps: str, local: bool = False) -> List:
-	import ast
-
-	required_apps_re = re.compile(r"required_apps\s+=\s+(.*)")
-
 	if local:
-		required_deps = pathlib.Path(required_deps).read_text()
+		read_failed = False
+		decode_failed = False
+		try:
+			required_deps = pathlib.Path(required_deps).read_text(encoding="utf-8")
+		except OSError:
+			read_failed = True
+		except UnicodeError:
+			decode_failed = True
+		if read_failed:
+			raise DependencyTransportError() from None
+		if decode_failed:
+			raise DependencyParseError() from None
+	if not isinstance(required_deps, str):
+		raise DependencyParseError() from None
 
-	_req_apps_tag = required_apps_re.search(required_deps)
-	req_apps_tag = _req_apps_tag[1]
-	return ast.literal_eval(req_apps_tag)
+	parse_failed = False
+	try:
+		tree = ast.parse(required_deps)
+	except (SyntaxError, TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+
+	values = []
+	found_statements = set()
+	try:
+		for statement in tree.body:
+			value_node = None
+			if isinstance(statement, ast.Assign) and any(
+				isinstance(target, ast.Name) and target.id == "required_apps"
+				for target in statement.targets
+			):
+				value_node = statement.value
+			elif (
+				isinstance(statement, ast.AnnAssign)
+				and isinstance(statement.target, ast.Name)
+				and statement.target.id == "required_apps"
+			):
+				value_node = statement.value
+			elif (
+				isinstance(statement, ast.AugAssign)
+				and isinstance(statement.target, ast.Name)
+				and statement.target.id == "required_apps"
+			):
+				if not isinstance(statement.op, ast.Add):
+					raise ValueError
+				value_node = statement.value
+
+			if value_node is None:
+				continue
+			found_statements.add(id(statement))
+			literal = ast.literal_eval(value_node)
+			if not isinstance(literal, (list, tuple)) or not all(
+				isinstance(item, str) and item for item in literal
+			):
+				raise ValueError
+			if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+				values = list(literal)
+			else:
+				values.extend(literal)
+
+		for node in ast.walk(tree):
+			if id(node) in found_statements:
+				continue
+			if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and any(
+				isinstance(target, ast.Name) and target.id == "required_apps"
+				for target in (
+					node.targets
+					if isinstance(node, ast.Assign)
+					else (node.target,)
+				)
+			):
+				raise ValueError
+	except (TypeError, ValueError):
+		parse_failed = True
+	if parse_failed:
+		raise DependencyParseError() from None
+	return values
 
 
 def get_remote(app, bench_path="."):

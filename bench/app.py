@@ -24,6 +24,7 @@ import semantic_version as sv
 
 # imports - module imports
 import bench
+from bench.exceptions import DependencyCycleError
 from bench.utils import (
 	UNSET_ARG,
 	fetch_details_from_tag,
@@ -375,15 +376,9 @@ class App(AppMeta):
 
 		if self.on_disk:
 			required_deps = os.path.join(self.mount_path, self.app_name, "hooks.py")
-			try:
-				return required_apps_from_hooks(required_deps, local=True)
-			except IndexError:
-				return []
-		try:
-			required_deps = get_required_deps(self.org, self.repo, self.tag or self.branch)
-			return required_apps_from_hooks(required_deps)
-		except Exception:
-			return []
+			return required_apps_from_hooks(required_deps, local=True)
+		required_deps = get_required_deps(self.org, self.repo, self.tag or self.branch)
+		return required_apps_from_hooks(required_deps)
 
 	def update_app_state(self, *, token):
 		self.bench.apps.validate_mutation_token(token=token)
@@ -736,18 +731,40 @@ def make_resolution_plan(app: App, bench: "Bench"):
 	decide what apps and versions to install and in what order
 	"""
 	resolution = OrderedDict()
-	resolution[app.app_name] = app
+	resolved = set()
+	visiting = []
 
-	for app_name in app._get_dependencies():
-		dep_app = App(app_name, bench=bench)
-		is_valid_frappe_branch(dep_app.url, dep_app.branch)
-		dep_app.required_by = app.name
-		if dep_app.app_name in resolution:
-			click.secho(f"{dep_app.app_name} is already resolved skipping", fg="yellow")
-			continue
-		resolution[dep_app.app_name] = dep_app
-		resolution.update(make_resolution_plan(dep_app, bench))
-		app.local_resolution = [repo_name for repo_name, _ in reversed(resolution.items())]
+	def visit(current_app):
+		app_name = current_app.app_name
+		if app_name in visiting:
+			cycle_start = visiting.index(app_name)
+			raise DependencyCycleError((*visiting[cycle_start:], app_name))
+		if app_name in resolved:
+			return
+
+		visiting.append(app_name)
+		direct_dependencies = []
+		for dependency in current_app._get_dependencies():
+			dep_app = App(dependency, bench=bench)
+			is_valid_frappe_branch(dep_app.url, dep_app.branch)
+			if dep_app.required_by is None:
+				dep_app.required_by = current_app.name
+			if dep_app.app_name not in direct_dependencies:
+				direct_dependencies.append(dep_app.app_name)
+			if dep_app.app_name in resolved:
+				click.secho(
+					f"{dep_app.app_name} is already resolved skipping",
+					fg="yellow",
+				)
+				continue
+			visit(dep_app)
+
+		visiting.pop()
+		current_app.local_resolution = direct_dependencies
+		resolved.add(app_name)
+		resolution[app_name] = current_app
+
+	visit(app)
 	return resolution
 
 
@@ -827,7 +844,7 @@ def get_app(
 	if resolve_deps:
 		resolution = make_resolution_plan(app, metadata_bench)
 		click.secho("Following apps will be installed", fg="bright_blue")
-		for idx, resolved_app in enumerate(reversed(resolution.values()), start=1):
+		for idx, resolved_app in enumerate(resolution.values(), start=1):
 			print(
 				f"{idx}. {resolved_app.name} "
 				f"{f'(required by {resolved_app.required_by})' if resolved_app.required_by else ''}"
@@ -963,7 +980,7 @@ def install_resolved_deps(
 		# Terminal dependency
 		del resolution["frappe"]
 
-	for repo_name, app in reversed(resolution.items()):
+	for repo_name, app in resolution.items():
 		existing_dir, path_to_app = check_existing_dir(bench_path, repo_name)
 		if existing_dir:
 			is_compatible = False
