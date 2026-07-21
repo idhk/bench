@@ -1,0 +1,235 @@
+import os
+import tarfile
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+import bench.app as app_module
+from bench.app import App
+from bench.bench import Bench
+from bench.utils.app import check_existing_dir, get_app_name
+from bench.utils.paths import UnsafePathError
+from bench.utils.state import AppsStateReadError
+
+
+def _make_bench(root):
+	for relative in ("apps", "sites", "config", "logs", "config/pids"):
+		(root / relative).mkdir(parents=True, exist_ok=True)
+	return root
+
+
+def _bound_app(bench, name="demo"):
+	app = object.__new__(App.__wrapped__)
+	app.bench = bench
+	app.app_name = name
+	app.name = name
+	app.repo = name
+	app.from_apps = True
+	app.on_disk = True
+	return app
+
+
+def test_app_remove_uses_bound_bench_instead_of_cwd(tmp_path, monkeypatch):
+	target = _make_bench(tmp_path / "target bench")
+	other = _make_bench(tmp_path / "cwd bench")
+	(target / "apps" / "demo").mkdir()
+	(other / "apps" / "demo").mkdir()
+	(target / "apps" / "demo" / "target.txt").write_text("target", encoding="utf-8")
+	(other / "apps" / "demo" / "other.txt").write_text("other", encoding="utf-8")
+	bench = Bench.__wrapped__(str(target))
+	app = _bound_app(bench)
+	monkeypatch.chdir(other)
+
+	with bench.apps.mutation() as token:
+		app.remove(no_backup=True, token=token)
+
+	assert not (target / "apps" / "demo").exists()
+	assert (other / "apps" / "demo" / "other.txt").read_text(encoding="utf-8") == "other"
+
+
+def test_app_archive_is_bound_to_target_and_avoids_collision(tmp_path, monkeypatch):
+	target = _make_bench(tmp_path / "target bench")
+	other = _make_bench(tmp_path / "cwd bench")
+	active = target / "apps" / "demo"
+	active.mkdir()
+	(active / "target.txt").write_text("target", encoding="utf-8")
+	existing_archive = target / "archived" / "apps" / f"demo-{date.today()}"
+	existing_archive.mkdir(parents=True)
+	(existing_archive / "old.txt").write_text("old", encoding="utf-8")
+	bench = Bench.__wrapped__(str(target))
+	app = _bound_app(bench)
+	monkeypatch.chdir(other)
+
+	with bench.apps.mutation() as token:
+		app.remove(token=token)
+
+	new_archive = target / "archived" / "apps" / f"demo-{date.today()}_1"
+	assert (new_archive / "target.txt").read_text(encoding="utf-8") == "target"
+	assert (existing_archive / "old.txt").read_text(encoding="utf-8") == "old"
+	assert not (other / "archived").exists()
+
+
+@pytest.mark.parametrize("spelling", ["relative", "dotdot", "trailing", "absolute"])
+def test_app_remove_canonicalizes_supported_bench_spellings(
+	tmp_path, monkeypatch, spelling
+):
+	parent = tmp_path / "parent"
+	target = _make_bench(parent / "target bench")
+	active = target / "apps" / "demo"
+	active.mkdir()
+	(active / "sentinel").write_text("safe", encoding="utf-8")
+	monkeypatch.chdir(parent)
+	bench_path = {
+		"relative": "target bench",
+		"dotdot": os.path.join("sibling", "..", "target bench"),
+		"trailing": f"target bench{os.sep}",
+		"absolute": str(target),
+	}[spelling]
+	if spelling == "dotdot":
+		(parent / "sibling").mkdir()
+	bench = Bench.__wrapped__(bench_path)
+	app = _bound_app(bench)
+
+	with bench.apps.mutation() as token:
+		app.remove(no_backup=True, token=token)
+
+	assert not active.exists()
+
+
+def test_app_remove_unlinks_leaf_symlink_without_following_target(tmp_path):
+	root = _make_bench(tmp_path / "bench")
+	referent = tmp_path / "external app"
+	referent.mkdir()
+	(referent / "sentinel").write_text("preserve", encoding="utf-8")
+	(root / "apps" / "demo").symlink_to(referent, target_is_directory=True)
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+
+	with bench.apps.mutation() as token:
+		app.remove(no_backup=True, token=token)
+
+	assert not (root / "apps" / "demo").exists()
+	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "nested/app", r"nested\\app", "/tmp/app"])
+def test_app_remove_rejects_non_component_names(tmp_path, name):
+	root = _make_bench(tmp_path / "bench")
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench, name=name)
+
+	with bench.apps.mutation() as token:
+		with pytest.raises(UnsafePathError, match="one path component"):
+			app.remove(no_backup=True, token=token)
+
+
+def test_app_remove_rejects_symlink_ancestor_in_bench_path(tmp_path):
+	real_parent = tmp_path / "real parent"
+	root = _make_bench(real_parent / "bench")
+	(root / "apps" / "demo").mkdir()
+	alias_parent = tmp_path / "alias parent"
+	alias_parent.symlink_to(real_parent, target_is_directory=True)
+	bench = Bench.__wrapped__(str(alias_parent / "bench"))
+
+	with pytest.raises(AppsStateReadError, match="layout is unavailable"):
+		with bench.apps.mutation():
+			pass
+
+	assert (root / "apps" / "demo").is_dir()
+
+
+def test_get_cached_unlinks_leaf_symlink_before_extracting(tmp_path, monkeypatch):
+	root = _make_bench(tmp_path / "bench")
+	referent = tmp_path / "external app"
+	referent.mkdir()
+	(referent / "sentinel").write_text("preserve", encoding="utf-8")
+	(root / "apps" / "demo").symlink_to(referent, target_is_directory=True)
+	payload_root = tmp_path / "payload"
+	(payload_root / "demo").mkdir(parents=True)
+	(payload_root / "demo" / "from-cache").write_text("cache", encoding="utf-8")
+	cache_path = tmp_path / "demo.tar"
+	with tarfile.open(cache_path, "w") as archive:
+		archive.add(payload_root / "demo", arcname="demo")
+
+	bench = Bench.__wrapped__(str(root))
+	app = _bound_app(bench)
+	app.cache_key = "cache-key"
+	monkeypatch.setattr(
+		app_module,
+		"validate_cache_and_get_path",
+		lambda _app_name, _cache_key: cache_path,
+	)
+
+	with bench.apps.mutation() as token:
+		assert app.get_cached(token=token)
+
+	assert (referent / "sentinel").read_text(encoding="utf-8") == "preserve"
+	assert (root / "apps" / "demo" / "from-cache").read_text(encoding="utf-8") == "cache"
+	assert not (root / "apps" / "demo").is_symlink()
+
+
+def test_install_resolved_deps_delegates_confirmed_removal_to_bound_app(
+	tmp_path, monkeypatch
+):
+	root = _make_bench(tmp_path / "bench")
+	(root / "apps" / "demo").mkdir()
+	bench = Bench.__wrapped__(str(root))
+	bench.apps.states = {
+		"demo": {"resolution": {"branch": "main"}},
+	}
+	calls = []
+	resolved_app = SimpleNamespace(
+		tag="other",
+		name="demo",
+		remove=lambda **kwargs: calls.append(("remove", kwargs)),
+		update_app_state=lambda **kwargs: calls.append(("state", kwargs)),
+		install_resolved_apps=lambda **kwargs: calls.append(("install", kwargs)),
+	)
+	monkeypatch.setattr(app_module.click, "confirm", lambda _message: True)
+
+	with bench.apps.mutation() as token:
+		app_module.install_resolved_deps(
+			bench,
+			{"demo": resolved_app},
+			bench_path=str(root),
+			token=token,
+		)
+
+	assert calls == [
+		("state", {"token": token}),
+		("remove", {"no_backup": True, "token": token}),
+		(
+			"install",
+			{"skip_assets": False, "verbose": False, "token": token},
+		),
+	]
+
+
+def test_get_app_name_rejects_declared_name_that_escapes_apps(tmp_path):
+	root = _make_bench(tmp_path / "bench")
+	source = root / "apps" / "folder"
+	source.mkdir()
+	(source / "pyproject.toml").write_text(
+		'[project]\nname = "../outside"\n', encoding="utf-8"
+	)
+	bench = Bench.__wrapped__(str(root))
+
+	with bench.apps.mutation() as token:
+		with pytest.raises(UnsafePathError, match="one path component"):
+			get_app_name(
+				str(root),
+				"folder",
+				bench_apps=bench.apps,
+				token=token,
+			)
+
+	assert source.is_dir()
+	assert not (root / "outside").exists()
+
+
+def test_check_existing_dir_rejects_non_component_repo_name(tmp_path):
+	root = _make_bench(tmp_path / "bench")
+
+	with pytest.raises(UnsafePathError, match="one path component"):
+		check_existing_dir(str(root), "../outside")

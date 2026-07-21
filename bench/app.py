@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -39,6 +40,7 @@ from bench.utils import (
 )
 from bench.utils.bench import build_assets, install_python_dev_dependencies
 from bench.utils.process import run_checked
+from bench.utils.paths import SafePath, UnsafePathError
 from bench.utils.render import step
 
 if typing.TYPE_CHECKING:
@@ -46,6 +48,57 @@ if typing.TYPE_CHECKING:
 
 
 logger = logging.getLogger(bench.PROJECT_NAME)
+
+
+def _require_directory(path: SafePath) -> SafePath:
+	if path.identity is None or not stat.S_ISDIR(path.identity.mode):
+		raise UnsafePathError(f"path must be a directory: {path.path}")
+	return path
+
+
+def _bench_root(bench_instance) -> SafePath:
+	root_argument = getattr(
+		bench_instance, "_root_argument", os.path.abspath(bench_instance.name)
+	)
+	return _require_directory(SafePath.root_argument(root_argument))
+
+
+def _bench_apps_root(bench_instance) -> SafePath:
+	return _require_directory(SafePath.child_component(_bench_root(bench_instance), "apps"))
+
+
+def _app_path_guard(
+	bench_instance,
+	app_name: str,
+	*,
+	must_exist: bool,
+	allow_leaf_symlink: bool = False,
+) -> SafePath:
+	return SafePath.child_component(
+		_bench_apps_root(bench_instance),
+		app_name,
+		must_exist=must_exist,
+		allow_leaf_symlink=allow_leaf_symlink,
+	)
+
+
+def _ensure_directory_component(anchor: SafePath, component: str) -> SafePath:
+	candidate = SafePath.child_component(anchor, component, must_exist=False)
+	if candidate.exists:
+		return _require_directory(candidate)
+	anchor.revalidate()
+	candidate.revalidate()
+	os.mkdir(candidate.path)
+	return _require_directory(SafePath.child_component(anchor, component))
+
+
+def _next_archive_path(anchor: SafePath, basename: str) -> SafePath:
+	for suffix in range(100):
+		component = basename if suffix == 0 else f"{basename}_{suffix}"
+		candidate = SafePath.child_component(anchor, component, must_exist=False)
+		if not candidate.exists:
+			return candidate
+	raise FileExistsError(f"No available archive path for {basename}")
 
 
 class AppMeta:
@@ -213,23 +266,35 @@ class App(AppMeta):
 	@step(title="Archiving App {repo}", success="App {repo} Archived")
 	def remove(self, no_backup: bool = False, *, token):
 		self.bench.apps.validate_mutation_token(token=token)
-		active_app_path = os.path.join("apps", self.app_name)
+		active_app = _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=True,
+			allow_leaf_symlink=True,
+		)
 
-		if no_backup:
-			if not os.path.islink(active_app_path):
-				shutil.rmtree(active_app_path)
-			else:
-				os.remove(active_app_path)
-			log(f"App deleted from {active_app_path}")
+		if active_app.leaf_is_symlink:
+			active_app.unlink_leaf()
+			log(f"App deleted from apps/{self.app_name}")
+		elif no_backup:
+			active_app.remove_tree()
+			log(f"App deleted from apps/{self.app_name}")
 		else:
-			archived_path = os.path.join("archived", "apps")
-			archived_name = get_available_folder_name(
-				f"{self.app_name}-{date.today()}", archived_path
+			root = _bench_root(self.bench)
+			archived_root = _ensure_directory_component(root, "archived")
+			archived_apps = _ensure_directory_component(archived_root, "apps")
+			archived_app = _next_archive_path(
+				archived_apps,
+				f"{self.app_name}-{date.today()}",
 			)
-			archived_app_path = os.path.join(archived_path, archived_name)
-
-			shutil.move(active_app_path, archived_app_path)
-			log(f"App moved from {active_app_path} to {archived_app_path}")
+			active_app.revalidate()
+			archived_apps.revalidate()
+			archived_app.revalidate()
+			os.rename(active_app.path, archived_app.path)
+			log(
+				f"App moved from apps/{self.app_name} "
+				f"to archived/apps/{archived_app.path.name}"
+			)
 
 		self.from_apps = False
 		self.on_disk = False
@@ -371,7 +436,12 @@ class App(AppMeta):
 	"""
 
 	def get_app_path(self) -> Path:
-		return Path(self.bench.name) / "apps" / self.app_name
+		return _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=False,
+			allow_leaf_symlink=True,
+		).path
 
 	def get_app_cache_temp_path(self, is_compressed=False) -> Path:
 		cache_path = get_bench_cache_path("apps")
@@ -396,9 +466,17 @@ class App(AppMeta):
 		if not (cache_path := validate_cache_and_get_path(self.app_name, self.cache_key)):
 			return False
 
-		app_path = self.get_app_path()
-		if app_path.is_dir():
-			shutil.rmtree(app_path)
+		app_guard = _app_path_guard(
+			self.bench,
+			self.app_name,
+			must_exist=False,
+			allow_leaf_symlink=True,
+		)
+		if app_guard.exists:
+			if app_guard.leaf_is_symlink:
+				app_guard.unlink_leaf()
+			else:
+				_require_directory(app_guard).remove_tree()
 
 		click.secho(
 			f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
@@ -408,7 +486,13 @@ class App(AppMeta):
 		with tarfile.open(cache_path, mode) as tar:
 			extraction_filter = get_app_cache_extract_filter(count_threshold=150_000)
 			try:
-				tar.extractall(app_path.parent, filter=extraction_filter)
+				apps_root = _bench_apps_root(self.bench)
+				apps_root.revalidate()
+				tar.extractall(apps_root.path, filter=extraction_filter)
+				extracted_app = _require_directory(
+					_app_path_guard(self.bench, self.app_name, must_exist=True)
+				)
+				extracted_app.revalidate()
 				click.secho(
 					f"Bench app-cache: extraction succeeded for {self.app_name}",
 					fg="green",
@@ -420,7 +504,17 @@ class App(AppMeta):
 					fg="yellow",
 				)
 				logger.exception(message)
-				shutil.rmtree(app_path)
+				failed_app = _app_path_guard(
+					self.bench,
+					self.app_name,
+					must_exist=False,
+					allow_leaf_symlink=True,
+				)
+				if failed_app.exists:
+					if failed_app.leaf_is_symlink:
+						failed_app.unlink_leaf()
+					else:
+						_require_directory(failed_app).remove_tree()
 				return False
 
 		self.bench.apps.validate_mutation_token(token=token)
@@ -925,7 +1019,7 @@ def install_resolved_deps(
 				f"Do you wish to clone and install the already installed {prefix}ompatible app"
 			):
 				click.secho(f"Removing installed app {app.name}", fg="yellow")
-				shutil.rmtree(path_to_app)
+				app.remove(no_backup=True, token=token)
 			else:
 				continue
 		app.install_resolved_apps(

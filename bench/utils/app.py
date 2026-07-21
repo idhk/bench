@@ -3,6 +3,7 @@ import ast
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import sys
 import warnings
@@ -19,6 +20,7 @@ from bench.exceptions import (
 	VersionNotFound,
 )
 from bench.utils.process import ProcessExecutionError, run_checked
+from bench.utils.paths import SafePath
 
 
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
@@ -286,12 +288,21 @@ def get_app_name(
 	bench_apps.validate_mutation_token(token=token)
 
 	app_name = None
-	apps_path = os.path.join(os.path.abspath(bench_path), "apps")
+	root_argument = getattr(
+		bench_apps.bench, "_root_argument", os.path.abspath(bench_apps.bench.name)
+	)
+	root = SafePath.root_argument(root_argument)
+	apps_root = SafePath.child_component(root, "apps")
+	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
+		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
+	source = SafePath.child_component(apps_root, folder_name)
+	if source.identity is None or not stat.S_ISDIR(source.identity.mode):
+		raise ValueError(f"App path is not a directory: {source.path}")
 
-	config_py_path = os.path.join(apps_path, folder_name, "setup.cfg")
-	setup_py_path = os.path.join(apps_path, folder_name, "setup.py")
+	config_py_path = os.path.join(source.path, "setup.cfg")
+	setup_py_path = os.path.join(source.path, "setup.py")
 
-	pyproject_path = os.path.join(apps_path, folder_name, "pyproject.toml")
+	pyproject_path = os.path.join(source.path, "pyproject.toml")
 	pyproject = get_pyproject(pyproject_path)
 	if pyproject:
 		app_name = pyproject.get("project", {}).get("name")
@@ -317,8 +328,17 @@ def get_app_name(
 		)
 
 	if app_name and folder_name != app_name:
+		destination = SafePath.child_component(
+			apps_root,
+			app_name,
+			must_exist=False,
+		)
+		if destination.exists:
+			raise FileExistsError(f"App destination already exists: {destination.path}")
 		bench_apps.validate_mutation_token(token=token)
-		os.rename(os.path.join(apps_path, folder_name), os.path.join(apps_path, app_name))
+		source.revalidate()
+		destination.revalidate()
+		os.rename(source.path, destination.path)
 		bench_apps.validate_mutation_token(token=token)
 		return app_name
 
@@ -339,9 +359,21 @@ def get_pyproject(pyproject_path: str) -> Optional[dict]:
 
 
 def check_existing_dir(bench_path, repo_name):
-	cloned_path = os.path.join(bench_path, "apps", repo_name)
-	dir_already_exists = os.path.isdir(cloned_path)
-	return dir_already_exists, cloned_path
+	root = SafePath.root_argument(bench_path)
+	apps_root = SafePath.child_component(root, "apps")
+	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
+		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
+	cloned_path = SafePath.child_component(
+		apps_root,
+		repo_name,
+		must_exist=False,
+		allow_leaf_symlink=True,
+	)
+	dir_already_exists = cloned_path.exists and (
+		cloned_path.leaf_is_symlink
+		or stat.S_ISDIR(cloned_path.identity.mode)
+	)
+	return dir_already_exists, os.fspath(cloned_path.path)
 
 
 def get_current_version(app, bench_path="."):
