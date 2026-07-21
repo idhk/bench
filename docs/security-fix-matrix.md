@@ -4,6 +4,8 @@
 
 This matrix converges the six read-only investigations in `reports/` into an implementation admission and ownership plan. It is not a new vulnerability report and does not broaden any report's evidence.
 
+> **Final-status note:** Sections 1 through 9 preserve the audit-time admission plan. Sections 10 through 12 record the final implementation disposition at code SHA `f60f9d461ba82d60dc989ada91cee5bfae99d76f` and control when a historical plan row differs from the completed P0/P1 integration.
+
 | Item | Pinned value |
 | --- | --- |
 | Audited production source (`BASE`) | `6dbfd026e3cb4ccd26725baba08e1a6f48e81588` |
@@ -232,3 +234,482 @@ A finding is not closed merely because its primary file changed.
 - F-07 must exercise chain, self-cycle, two-node cycle, shared dependency, authenticated/transport/status/parse failures, and genuine no-dependency input.
 - F-17 can be closed only as a documented/tested topology decision, not as a claimed runtime bug repair.
 - F-18's evidence/admission gate remains closed until R6's five-part gate is met and its status becomes `CONFIRMED`; an Easy Install change for F-04 does not alter that status. Confirmation then routes the implementation to the demonstrated first-bad owner and does not by itself admit a Bench patch.
+
+## 10. Final implementation disposition
+
+| Item | Final value |
+| --- | --- |
+| Audited production source (`BASE`) | `6dbfd026e3cb4ccd26725baba08e1a6f48e81588` |
+| Final code SHA | `f60f9d461ba82d60dc989ada91cee5bfae99d76f` |
+| C1 | **GO for private maintainer review within the tested P0/P1 scope**; no open admitted/confirmed P0/P1 blocker; F-11 is adjudicated deferred P2, F-10 through F-16 retain the partial/deferred dispositions below, F-17/F-18 retain policy/evidence status, and review of the admitted integration additionally found the two P2 gaps recorded in the F-07/F-10 rows |
+| C2 | **GO for private maintainer review within the tested P0/P1 scope**; 17-module CI list complete and no pseudo-tests |
+| C3 | **GO for private maintainer review within the tested P0/P1 scope**; untested platforms/integrations remain explicit |
+
+The final finding-by-finding status is:
+
+| ID | Final code disposition | Final boundary or remaining work |
+| --- | --- | --- |
+| F-01 | **P0 repair implemented and verified** | Dynamic Git refs/remotes use literal argv and checked execution. Public release still requires private coordination. |
+| F-02 | **P0 repair implemented and verified** | Bench drop is anchored, signature-checked, nonempty-checked, and revalidated at the sink. Private coordination remains required. |
+| F-03 | **P0 repair implemented and verified** | Init rollback owns only created paths, preserves pre-existing/nonempty roots, serializes a target, and propagates nonzero failure. Private coordination remains required. |
+| F-04 | **P0 repair implemented and verified across Bench and Easy Install** | CLI/process/playbook/Easy Install displays and exceptions use safe redacted data; Easy Install discards child output. Private coordination remains required. |
+| F-05 | **P1 repair implemented and verified** | Persistent per-Bench lock, reload-under-lock, mutation token, pending generation, atomic replacement, and recovery landed. Native Windows locking remains **NOT TESTED / P2**. |
+| F-06 | **P1 repair implemented and verified** | App delete/archive is anchored to the bound Bench and guarded against unsafe identity changes. |
+| F-07 | **P1 repair implemented and verified** | Dependency transport/HTTP/auth/parse/cycle failures are typed and graph traversal is deterministic. A separate pre-existing P2 remains where clone/install failure can escape manifest publication. |
+| F-08 | **P1 repair implemented and verified for the focused grammar** | App metadata consumes the structured Git URL parser; ambiguous forms fail closed. Untested URL/platform forms remain policy work. |
+| F-09 | **Foundation behavior implemented and verified** | The structured runner preserves caller env precedence without mutating its mapping. Broader public-wrapper policy remains later compatibility work. |
+| F-10 | **DEFERRED / open P2 caller gap** | Checked process primitives exist, but package-inventory errors can still become empty app sets in `bench/bench.py`. |
+| F-11 | **DEFERRED / P2** | CLI secret handling landed; the separate parsed-command root-policy repair did not. Do not publish operational bypass detail. |
+| F-12 | **PARTIAL: foundation and P0/P1 sinks only** | Full string-command/path-space migration and the distinct cron shell contract remain deferred. |
+| F-13 | **PARTIAL: shared state foundation only** | Exclusion-file fail-closed behavior and its caller policy remain deferred. |
+| F-14 | **DEFERRED / P2** | Literal ref verification and compatibility follow-ups do not implement the detached-tag/commit update policy or state-schema migration. |
+| F-15 | **PARTIAL: generic path foundation only** | Full site-name enforcement remains deferred; forwarded Frappe impact remains only partially confirmed and untested. |
+| F-16 | **DEFERRED / P2** | Exact distribution identity matching and folder-to-distribution policy did not land. |
+| F-17 | **Conditional pinned-snapshot resolver incompatibility only** | No unconditional runtime defect was confirmed and no dependency range changed. Installation topology remains a policy/CI item. |
+| F-18 | **INSUFFICIENT EVIDENCE; gate CLOSED** | No asset, workflow, Compose, image, volume, cache, or proxy upgrade fix landed. No causal attribution is admitted. |
+
+The final 17-module suite passed 498 tests with 9 expected `setup.py` deprecation warnings. Full broad pytest was **NOT RUN**; full pre-commit was **NOT TESTED**; full-tree Ruff retained the same 13 pre-existing errors found at `BASE` and added 0. See [test evidence](test-evidence.md) and the [compatibility matrix](compatibility-matrix.md) for exact limits.
+
+### 10.1 Finding-to-commit mapping
+
+These short SHAs are primary repair commits and material compatibility follow-ups from `git log BASE..f60f9d4`. A shared foundation may appear in more than one row; its presence does not make a partial or deferred finding closed.
+
+| ID | Primary repair commit(s) | Compatibility/hardening follow-up | Mapping boundary |
+| --- | --- | --- | --- |
+| F-01 | `f9a9d96`, `411a305`, `cc20b6c`, `1d97eb4` | `5355170`, `f520a80` | Process foundation plus all admitted Bench/App Git sinks; older-Git/ref compatibility retained. |
+| F-02 | `3970e8d`, `43fb26d` | None | Shared path guard plus Bench drop consumer. |
+| F-03 | `2d6ce84`, `e6f34a7`, `16b8d41`, `6b237cd`, `7b67b87` | None | Complete admitted init rollback series. |
+| F-04 | `969dbb5`, `d685c31`, `2035ee5`, `e6afbc3`, `092c85b` | `1fe6f94`, `a58ce55`, `89d9d74`, `7cb6728`, `cdb0be3`, `cfcb988`, `7d342f0`, `ad02cbc`, `f60f9d4` | Shared redaction, Bench CLI, Easy Install, edge-case hardening, restored playbook return, and nonzero site failure. |
+| F-05 | `fe3ab47`, `70d73b7`, `a8fe88e`, `9b23c65`, `c98712c`, `f51a42e`, `706c009` | `1ab2126` | File/lock foundation, paired state publication/recovery, App adapters, high-level owner, and Windows directory-fsync policy. |
+| F-06 | `3970e8d`, `46fa77d` | `f1d5a9d`, `0dc0ab7` | Bound-Bench app removal plus path/token edge closure. |
+| F-07 | `54c70f3`, `58e5618` | `f1d5a9d`, `b4dbe19`, `d917431` | Typed failures and graph resolution; ambiguous/name-tag dependency sources hardened. |
+| F-08 | `862762c`, `c7b88c8` | `5a99b1e`, `f1d5a9d`, `b4dbe19`, `bec0a3f` | Structured parser plus App metadata consumer and ambiguity/repository-probe hardening. |
+| F-09 | `f9a9d96` **(foundation-only)** | None | Env precedence/non-mutation behavior in the structured runner; broader wrapper policy remains open. |
+| F-10 | **NONE — DEFERRED** | None | Checked primitives do not repair the inventory caller in `bench/bench.py`. |
+| F-11 | **NONE — DEFERRED** | None | `d685c31` repairs redaction only, not parsed root-command policy. |
+| F-12 | `f9a9d96` **(foundation/P0-P1 sinks only)** | None | Does not close the full caller migration or cron shell contract. |
+| F-13 | `fe3ab47`, `70d73b7`, `a8fe88e`, `9b23c65`, `c98712c` **(shared foundation-only)** | None | Does not change exclusion-file fail-closed policy/callers. |
+| F-14 | **NONE — DEFERRED** | `5355170`, `f520a80` **(compatibility only)** | Follow-ups preserve old Git/`HEAD` behavior; no detached-ref update policy or schema migration landed. |
+| F-15 | `3970e8d` **(generic path foundation-only)** | None | No site-selector consumer enforcement; downstream effect remains partially confirmed. |
+| F-16 | **NONE — DEFERRED** | None | No exact package/distribution identity repair. |
+| F-17 | **NONE — POLICY/CI DEFERRED** | None | No dependency edit or topology matrix landed; only pinned-snapshot evidence exists. |
+| F-18 | **NONE — INSUFFICIENT EVIDENCE / CLOSED** | None | No asset/workflow/Compose implementation was admitted. |
+
+## 11. A12 private PR split and description contract
+
+The current branch is a linear integration history, not an acceptable giant public security PR. A12 remains the required review split. Maintainers should coordinate privately, create staged branches, and reorder/cherry-pick the reviewed commits into dependency-safe PRs. PR numbers below are review buckets; they are not the current commit order and do not override code dependencies.
+
+Every PR description must contain these exact headings: **Problem**, **Root Cause**, **Impact**, **Fix**, **Regression Test**, **Verification Commands**, **Compatibility Risk**, **Rollback**, and **Security Disclosure Status**. The concise content below is the minimum; maintainers may add non-sensitive detail privately.
+
+### 11.1 A12 PR-to-commit and staging map
+
+The current commits cross A12 review buckets, so this is a routing map, not a blind `cherry-pick` script. Maintainers must privately split cross-cutting commits where necessary and keep each stage based on the accepted predecessor shown below.
+
+| A12 bucket | Current primary/follow-up commit source | Owner stage and required base | Final status |
+| --- | --- | --- | --- |
+| PR-1 dynamic Git refs | `f9a9d96`, `411a305`, `1d97eb4`, `cc20b6c`, `93b0af5`; follow-ups `5355170`, `f520a80` | I0 from `BASE`; I2 from accepted I0; I4 from accepted I2 | Implemented P0; private disclosure gate remains |
+| PR-2 `bench drop` | `3970e8d`, `43fb26d` | I0 from `BASE`, then I2 from accepted I0 | Implemented P0; private disclosure gate remains |
+| PR-3 init rollback | `2d6ce84`, `e6f34a7`, `16b8d41`, `6b237cd`, `7b67b87` | I3 from accepted C15 integration tip | Implemented P0; private disclosure gate remains |
+| PR-4 Bench CLI redaction | I0 redaction `969dbb5`, `1fe6f94`, `a58ce55`, `89d9d74`, `7cb6728`, `cdb0be3`, `cfcb988`, `7d342f0`, `ad02cbc`; I1 `d685c31` | I0 from `BASE`; I1 from accepted I3 tip; no I7 commit in this bucket | Implemented P0; private disclosure gate remains |
+| PR-5 atomic state/lock | `fe3ab47`, `70d73b7`, `a8fe88e`, `9b23c65`, `c98712c`, `f51a42e`, `706c009`; follow-up `1ab2126` | I0 → I2 → I4 → C15, each from its accepted predecessor | Implemented P1; native Windows lock remains **NOT TESTED / P2** |
+| PR-6 dependency graph/Git URL | `54c70f3`, `862762c`, `5a99b1e`, `58e5618`, `c7b88c8`, `f1d5a9d`, `b4dbe19`, `d917431`, `bec0a3f` | I0 from `BASE`; I4 from accepted I2 tip | Implemented P1 focused scope |
+| PR-7 cwd-independent App paths | `3970e8d`, `46fa77d`, `f1d5a9d`, `0dc0ab7`, `3653762`, `895616d`, `706c009` | I0 → accepted I2 prerequisite → I4 → C15 | Implemented P1 focused scope |
+| PR-8 path spaces/env/root policy | `f9a9d96` foundation-only | I0 only; do not open as a completed consumer PR | **PARTIAL/DEFERRED P2** |
+| PR-9 detached refs/site names/exact app matching | **NONE**; `5355170`/`f520a80` are PR-1 compatibility only | No production base admitted | **DEFERRED P2** |
+| PR-10 Easy Install | `2035ee5`, `e6afbc3`, `092c85b`, `f60f9d4` | I7 from accepted I1 tip; sole owner of I7 | F-04 implemented; F-18 remains **INSUFFICIENT EVIDENCE / CLOSED** |
+
+No staged PR may combine the ten buckets into one giant public diff. The exact landing sequence remains I0 → I2 → I4 → C15 → I3 → I1 → I7 even when one A12 review bucket contributes commits to more than one owner stage.
+
+### PR-1 — remove shell execution of dynamic Git refs
+
+##### Problem
+
+Externally influenced Git identity reached string shell boundaries.
+
+##### Root Cause
+
+Git ref and remote operations were assembled as command strings instead of typed argv.
+
+##### Impact
+
+Shell reinterpretation occurred at a command-execution boundary.
+
+##### Fix
+
+Use the I0 structured runner and literal commit/ref verification in all admitted Bench and App Git sinks.
+
+##### Regression Test
+
+Run process, Bench Git-boundary, and App Git-boundary modules with non-operational fixtures.
+
+##### Verification Commands
+
+Run the relevant modules from the explicit command in [test evidence](test-evidence.md), changed-file Ruff, and `git diff --check`.
+
+##### Compatibility Risk
+
+Shell syntax is no longer accepted as ref syntax; older-Git and `HEAD` behavior needs the `5355170`/`f520a80` follow-ups.
+
+##### Rollback
+
+Revert consumers before I0 foundations using the [rollback guide](rollback-guide.md).
+
+##### Security Disclosure Status
+
+F-01 requires private maintainer coordination; no public payload detail.
+
+### PR-2 — correct `bench drop` path basis and deletion guard
+
+##### Problem
+
+Drop could classify one directory and dispatch deletion against another path basis.
+
+##### Root Cause
+
+Site discovery mixed the target Bench with process cwd, and the sink lacked final identity/nonempty validation.
+
+##### Impact
+
+A nonempty Bench could be selected for recursive removal.
+
+##### Fix
+
+Anchor the root, validate the Bench signature and emptiness, and revalidate immediately before teardown.
+
+##### Regression Test
+
+Run `bench/tests/test_bench_paths.py` only inside verified temporary roots.
+
+##### Verification Commands
+
+Run the focused module, changed-file Ruff, and `git diff --check`.
+
+##### Compatibility Risk
+
+Unsafe symlink/cwd-dependent path spellings now fail closed.
+
+##### Rollback
+
+Revert PR-2 before removing the shared path foundation; never replace a revert with destructive history rewriting.
+
+##### Security Disclosure Status
+
+F-02 requires private maintainer coordination; do not publish a deletion recipe.
+
+### PR-3 — repair `init --ignore-exist` rollback
+
+##### Problem
+
+Failure cleanup could remove pre-existing data and report success.
+
+##### Root Cause
+
+Rollback did not record ownership of created paths or preserve the original nonzero failure.
+
+##### Impact
+
+Existing roots could be lost and automation could continue after failure.
+
+##### Fix
+
+Track owned paths, serialize by canonical target, revalidate, preserve nonempty/pre-existing roots, and propagate failure.
+
+##### Regression Test
+
+Run `bench/tests/test_init_rollback.py` with test-owned temporary targets.
+
+##### Verification Commands
+
+Run the focused module, syntax compile, changed-file Ruff, and `git diff --check`.
+
+##### Compatibility Risk
+
+Callers that depended on swallowed failures now receive nonzero status; lock behavior is **NOT TESTED** natively on Windows.
+
+##### Rollback
+
+Revert I3 only after stopping init operations and taking target backups.
+
+##### Security Disclosure Status
+
+F-03 requires private maintainer coordination; no operational loss recipe.
+
+### PR-4 — redact CLI log and failure secrets
+
+##### Problem
+
+Raw command data could reach logs, terminal output, and exceptions.
+
+##### Root Cause
+
+Display and exception paths lacked a shared fail-closed redaction contract.
+
+##### Impact
+
+Credentials or authenticated URL components could persist outside the child process.
+
+##### Fix
+
+Apply the I0 redactor only to the I0/I1 Bench CLI/internal/playbook surfaces. PR-10 is the sole owner of the standalone I7 Easy Install changes.
+
+##### Regression Test
+
+Run process-runner and CLI-security tests with placeholders only. Easy Install belongs solely to PR-10/I7.
+
+##### Verification Commands
+
+Run the relevant focused tests, inspect test/log output for placeholder leakage, and run `git diff --check`.
+
+##### Compatibility Risk
+
+Raw exception and log strings are intentionally no longer stable; plugin-specific argument forms remain **NOT TESTED**.
+
+##### Rollback
+
+Reverting reopens the disclosure surface and does not sanitize existing logs; revert I1 before I0. PR-10 owns the separate I7 reversal.
+
+##### Security Disclosure Status
+
+F-04 requires private maintainer coordination. No report has been sent and no public PR is authorized.
+
+### PR-5 — atomic app state and Bench lock
+
+##### Problem
+
+Concurrent or interrupted publication could leave empty, corrupt, lost, or cross-generation manifests.
+
+##### Root Cause
+
+`apps.txt` and `apps.json` were truncated directly without one persistent lock and recovery authority.
+
+##### Impact
+
+The app tree and published manifests could disagree.
+
+##### Fix
+
+Add durable file primitives, a per-Bench lock, one outer mutation token, pending generation checksums, ordered replacement, and recovery.
+
+##### Regression Test
+
+Run files, state consistency, Bench mutation-owner, and App state-adapter modules.
+
+##### Verification Commands
+
+Run the explicit security suite, the legacy app-state node, Python compile checks, and `git diff --check`.
+
+##### Compatibility Risk
+
+Low-level mutators now require a token; Windows directory `fsync` is weaker and native `msvcrt` locking is **NOT TESTED**.
+
+##### Rollback
+
+Recover every pending generation with current code before reverting I4, then I2, then I0 state layers.
+
+##### Security Disclosure Status
+
+Coordinate privately; do not publish destructive scheduling detail before deployment.
+
+### PR-6 — dependency graph, cycles, and Git URL parser
+
+##### Problem
+
+Dependency failures became “none,” cycles/shared nodes broke ordering, and valid URLs were parsed by delimiters.
+
+##### Root Cause
+
+Traversal had no shared graph state or typed failures, while URL metadata was parsed repeatedly and inconsistently.
+
+##### Impact
+
+Dependencies could be skipped, repeated, misordered, or associated with the wrong repository identity.
+
+##### Fix
+
+Use typed dependency errors, deterministic topological traversal, and one structured Git URL parser.
+
+##### Regression Test
+
+Run dependency-resolution, Git URL, App Git URL, and exception modules.
+
+##### Verification Commands
+
+Run the focused modules, changed-file Ruff, syntax compile, and `git diff --check`.
+
+##### Compatibility Risk
+
+Previously tolerated ambiguous URLs now fail closed; real network/provider behavior remains **NOT TESTED**.
+
+##### Rollback
+
+Revert I4 consumers before the parser/error foundation.
+
+##### Security Disclosure Status
+
+Standard coordinated repair; fixtures must contain no authenticated URL or operational payload.
+
+### PR-7 — make App paths independent of cwd
+
+##### Problem
+
+App delete/archive/cache/process operations could act on cwd instead of the bound Bench.
+
+##### Root Cause
+
+Low-level App paths were assembled relative to ambient process state.
+
+##### Impact
+
+A same-named app in a different Bench could be mutated.
+
+##### Fix
+
+Bind paths and subprocess cwd to one canonical Bench, validate app names/cache roots, and revalidate at mutation sinks.
+
+##### Regression Test
+
+Run App path, App Git-boundary, and App state-adapter modules.
+
+##### Verification Commands
+
+Run those modules, changed-file Ruff, and `git diff --check`.
+
+##### Compatibility Risk
+
+Cwd-dependent and unsafe symlink/cache integrations now fail closed.
+
+##### Rollback
+
+Revert C15 before I4, and I4 before I2/I0 path/state foundations.
+
+##### Security Disclosure Status
+
+Coordinate the cross-Bench repair without publishing mutation recipes.
+
+### PR-8 — path spaces, environment, and root judgment
+
+##### Problem
+
+String commands split spaced paths, env precedence was reversed, and raw argument positions misclassified root policy.
+
+##### Root Cause
+
+Command strings, mutable env merging, and unparsed `sys.argv` were used as policy inputs.
+
+##### Impact
+
+Commands could fail or receive wrong environment data, and privilege policy could be applied incorrectly.
+
+##### Fix
+
+Only the structured runner/env foundation landed in this P0/P1 series. Full argv/cron migration and parsed root-command policy remain **DEFERRED / P2**.
+
+##### Regression Test
+
+Current evidence is process-runner coverage only; future work requires command-argv and CLI-permission suites.
+
+##### Verification Commands
+
+Do not mark PR-8 complete until the future full caller list and supported platform matrix pass.
+
+##### Compatibility Risk
+
+Public string API, cron quoting, Windows behavior, aliases, and plugins remain unresolved or **NOT TESTED**.
+
+##### Rollback
+
+Any future consumer must be reverted before I0; the present env foundation follows the main rollback guide.
+
+##### Security Disclosure Status
+
+F-11 operational detail remains private; this deferred PR is not authorized for public opening.
+
+### PR-9 — detached refs, site names, and exact app matching
+
+##### Problem
+
+Detached refs lose kind/fail update, site selectors lack one direct-name contract, and raw package text can misidentify apps.
+
+##### Root Cause
+
+Symbolic-branch assumptions, unvalidated path components, and substring inventory matching are used.
+
+##### Impact
+
+Updates can stop after side effects, site operations can address unintended paths, and the wrong dev-dependency set can be selected.
+
+##### Fix
+
+This A12 bucket remains **DEFERRED / P2**. Generic Git/path/state primitives do not close its consumer policies.
+
+##### Regression Test
+
+Future work requires typed-ref/state, site-path/CLI, and exact package-inventory suites.
+
+##### Verification Commands
+
+Do not mark PR-9 complete without native update scenarios, downstream selector validation, and exact identity matrices.
+
+##### Compatibility Risk
+
+Immutable-pin policy, state migration, symlink policy, downstream Frappe behavior, and app-folder aliases remain unresolved.
+
+##### Rollback
+
+No PR-9 production change exists in this integration to revert.
+
+##### Security Disclosure Status
+
+Deferred coordinated work; forwarded downstream impact must remain described as partially confirmed.
+
+### PR-10 — Easy Install F-04 repair; F-18 remains root-cause-gated
+
+##### Problem
+
+Confirmed F-04 Easy Install failures exposed raw child details, and site-creation failure could be treated as continued setup. Separately, F-18 reports missing upgrade assets without a localized first-bad layer.
+
+##### Root Cause
+
+F-04 lacked a standalone safe failure contract. F-18 has **no confirmed root cause**.
+
+##### Impact
+
+Confirmed failure paths could expose sensitive data or continue after site failure; F-18 impact cannot yet be assigned to a Bench-owned layer.
+
+##### Fix
+
+Stage only the confirmed I7 redaction/output-discard/fail-fast work after I0/I1. Admit no F-18 asset, workflow, Compose, volume, cache, or proxy patch.
+
+##### Regression Test
+
+Run `bench/tests/test_easy_install.py` plus process-redaction conformance. A future F-18 patch requires two pinned retained-volume A→B reproductions and artifact/HTTP parity.
+
+##### Verification Commands
+
+Run the 101-test Easy Install/process subset, the full explicit suite, offline build, and `git diff --check`.
+
+##### Compatibility Risk
+
+Automation now receives nonzero site failure and no raw child output. Docker/TTY/network/service behavior remains **NOT TESTED**.
+
+##### Rollback
+
+Use `f60f9d4` → `092c85b` → `e6afbc3` → `2035ee5`; never deploy an intermediate state.
+
+##### Security Disclosure Status
+
+F-04 requires private coordination. F-18 remains **INSUFFICIENT EVIDENCE**, with no causal or public patch claim authorized.
+
+### 11.2 Landing order versus A12 numbering
+
+The dependency-safe implementation order is `I0 → I2 → I4 → C15 → I3 → I1 → I7`. I4 branches from the accepted I2 tip. A12 PR numbering groups review topics but does not authorize landing a consumer before its foundation. Maintainers must privately stage/reorder or cherry-pick the current commits to meet that dependency order, rerunning cross-owner tests after each integration. PR-8 and PR-9 remain deferred; F-18 content in PR-10 remains closed. Use several private staged PRs, not one giant public PR.
+
+## 12. Final release and disclosure gate
+
+Technical C1/C2/C3 review is GO for private maintainer review within the exact tested P0/P1 scope in [test evidence](test-evidence.md), but public release is not automatically authorized:
+
+- F-01 through F-04 require private maintainer coordination;
+- no report has been sent, and no public push or pull request has been made;
+- the evidence set contains no real secret or copyable exploit payload;
+- authorization/coordination remains required before PR creation, push, publication, or release;
+- all **PARTIAL**, **DEFERRED**, **NOT TESTED**, **PARTIALLY CONFIRMED**, and **INSUFFICIENT EVIDENCE** labels remain open and must not be rewritten as compatible or fixed.
