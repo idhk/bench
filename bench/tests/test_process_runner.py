@@ -108,6 +108,46 @@ def test_redact_argv_handles_sensitive_long_options_without_mutating(argv, expec
 	assert argv == original
 
 
+def test_redact_argv_normalizes_camel_and_compact_sensitive_names():
+	argv = [
+		"tool",
+		"--apiKey",
+		"OPTION_SEPARATE_MARKER",
+		"--APIKey=OPTION_EQUAL_MARKER",
+		"ACCESSKEY=ENV_MARKER",
+		"https://example.invalid/repo?authToken=QUERY_MARKER"
+		"#clientSecret=FRAGMENT_MARKER",
+		"config",
+		"set-common-config",
+		"-c",
+		"privateKey",
+		"CONFIG_PAIR_MARKER",
+		"-p",
+		"ordinary-short-value",
+		"--monkey=ordinary-animal",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"--apiKey",
+		"<redacted>",
+		"--APIKey=<redacted>",
+		"ACCESSKEY=<redacted>",
+		"https://example.invalid/repo?authToken=<redacted>"
+		"#clientSecret=<redacted>",
+		"config",
+		"set-common-config",
+		"-c",
+		"privateKey",
+		"<redacted>",
+		"-p",
+		"ordinary-short-value",
+		"--monkey=ordinary-animal",
+	]
+	assert argv == original
+
+
 def test_redact_argv_handles_urls_environment_assignments_and_control_characters():
 	argv = [
 		"tool",
@@ -472,6 +512,40 @@ def test_run_checked_hides_marker_in_malformed_url(tmp_path, caplog, capsys):
 		"-c",
 		"raise SystemExit(6)",
 		f"https://account:{marker}@[broken/repo",
+	]
+	original = argv.copy()
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.cmd[-1] == "<redacted>"
+	assert argv == original
+
+
+def test_run_checked_hides_marker_for_camel_sensitive_option(
+	tmp_path, caplog, capsys
+):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "CAMEL_OPTION_LOG_SECRET"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(7)",
+		"--clientSecret",
+		marker,
 	]
 	original = argv.copy()
 
