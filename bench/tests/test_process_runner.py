@@ -610,6 +610,28 @@ def test_get_cmd_output_compat_can_explicitly_return_failed_stdout(tmp_path):
 	assert output == "partial-value"
 
 
+def test_run_playbook_success_returns_zero(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	package_root = test_root / "bench-package"
+	playbooks = package_root / "playbooks"
+	bin_dir = test_root / "bin"
+	playbooks.mkdir(parents=True)
+	bin_dir.mkdir()
+	assert package_root.resolve().is_relative_to(test_root)
+	assert bin_dir.resolve().is_relative_to(test_root)
+
+	for executable_name in ("ansible", "ansible-playbook"):
+		executable = bin_dir / executable_name
+		executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+		executable.chmod(0o700)
+		assert executable.resolve().is_relative_to(test_root)
+
+	monkeypatch.setattr(bench, "__path__", [str(package_root)])
+	monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+	assert run_playbook("site.yml") == 0
+
+
 def test_run_playbook_failure_redacts_sensitive_extra_vars(tmp_path, monkeypatch):
 	test_root = tmp_path.resolve(strict=True)
 	package_root = test_root / "bench-package"

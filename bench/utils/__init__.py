@@ -383,7 +383,9 @@ def run_playbook(playbook_name, extra_vars=None, tag=None):
 	if tag:
 		args.extend(["-t", tag])
 
-	run_checked(args, cwd=os.path.join(bench.__path__[0], "playbooks"))
+	return run_checked(
+		args, cwd=os.path.join(bench.__path__[0], "playbooks")
+	).returncode
 
 
 def find_benches(directory: str = None) -> List:
