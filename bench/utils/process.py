@@ -31,7 +31,7 @@ _SENSITIVE_OPTION_PARTS = {
 	"token",
 }
 _SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
-_SENSITIVE_COMPACT_SUFFIXES = {
+_SENSITIVE_COMPACT_SUFFIXES = _SENSITIVE_OPTION_PARTS | {
 	"accesskey",
 	"accesstoken",
 	"apikey",

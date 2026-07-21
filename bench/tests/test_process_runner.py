@@ -148,6 +148,58 @@ def test_redact_argv_normalizes_camel_and_compact_sensitive_names():
 	assert argv == original
 
 
+def test_redact_argv_recognizes_core_compact_suffixes_without_false_positives():
+	argv = [
+		"tool",
+		"--dbrootpassword",
+		"OPTION_SEPARATE_MARKER",
+		"--servicepasswd=OPTION_EQUAL_MARKER",
+		"CLIENTTOKEN=ENV_MARKER",
+		"https://example.invalid/repo?adminsecret=QUERY_MARKER&view=summary"
+		"#servicecredential=FRAGMENT_MARKER&section=docs",
+		'{"dbcredentials":"JSON_MARKER","passwordless":"ordinary-json"}',
+		"config",
+		"set-common-config",
+		"-c",
+		"backupcredentials",
+		"CONFIG_PAIR_MARKER",
+		"-c",
+		"tokenizer",
+		"ordinary-config",
+		"--monkey=ordinary-animal",
+		"--cachekey=ordinary-cache",
+		"--secretary=ordinary-role",
+		"--tokenizer=ordinary-parser",
+		"--passwordless=ordinary-login",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"--dbrootpassword",
+		"<redacted>",
+		"--servicepasswd=<redacted>",
+		"CLIENTTOKEN=<redacted>",
+		"https://example.invalid/repo?adminsecret=<redacted>&view=summary"
+		"#servicecredential=<redacted>&section=docs",
+		'{"dbcredentials": "<redacted>", "passwordless": "ordinary-json"}',
+		"config",
+		"set-common-config",
+		"-c",
+		"backupcredentials",
+		"<redacted>",
+		"-c",
+		"tokenizer",
+		"ordinary-config",
+		"--monkey=ordinary-animal",
+		"--cachekey=ordinary-cache",
+		"--secretary=ordinary-role",
+		"--tokenizer=ordinary-parser",
+		"--passwordless=ordinary-login",
+	]
+	assert argv == original
+
+
 def test_redact_argv_handles_urls_environment_assignments_and_control_characters():
 	argv = [
 		"tool",
@@ -569,6 +621,40 @@ def test_run_checked_hides_marker_for_camel_sensitive_option(
 		"-c",
 		"raise SystemExit(7)",
 		"--clientSecret",
+		marker,
+	]
+	original = argv.copy()
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.cmd[-1] == "<redacted>"
+	assert argv == original
+
+
+def test_run_checked_hides_marker_for_compact_sensitive_suffix(
+	tmp_path, caplog, capsys
+):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "COMPACT_SUFFIX_LOG_MARKER"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(9)",
+		"--dbrootpassword",
 		marker,
 	]
 	original = argv.copy()
