@@ -10,7 +10,8 @@ import bench.app as app_module
 import bench.utils.app as app_utils
 from bench.app import App
 from bench.bench import Bench
-from bench.exceptions import CommandFailedError
+from bench.exceptions import CommandFailedError, InvalidRemoteException
+from bench.utils.process import ProcessExecutionError
 
 
 def _make_bench(root):
@@ -33,19 +34,31 @@ def _bound_soft_link_app(bench, source):
 	return app
 
 
-def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatch):
+def test_get_upstream_version_supports_legacy_git_and_keeps_ref_literal(
+	tmp_path, monkeypatch
+):
 	bench_root = tmp_path / "bench with spaces"
 	repo_dir = bench_root / "apps" / "demo-app"
 	print(f"temporary test root: {tmp_path.resolve()}")
 	assert repo_dir.resolve(strict=False).is_relative_to(tmp_path.resolve())
 	calls = []
-	outputs = iter(["", "__version__ = '16.0.0'\n"])
+	outputs = iter(
+		["topic;literal\n", "", "__version__ = '16.0.0'\n"]
+	)
 
 	def legacy_sink(*_args, **_kwargs):
 		pytest.fail("legacy process sink used")
 
 	def fake_run_checked(argv, **kwargs):
 		calls.append((argv, kwargs))
+		if "--end-of-options" in argv:
+			result = subprocess.CompletedProcess(
+				argv,
+				129,
+				stdout="",
+				stderr="error: unknown option `end-of-options'",
+			)
+			raise ProcessExecutionError(result, argv)
 		return SimpleNamespace(stdout=next(outputs))
 
 	monkeypatch.setattr(app_utils, "run_checked", fake_run_checked, raising=False)
@@ -57,7 +70,7 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatc
 	assert (
 		app_utils.get_upstream_version(
 			"demo-app",
-			branch="--option-shaped-ref",
+			branch="topic;literal",
 			bench_path=str(bench_root),
 		)
 		== "16.0.0"
@@ -66,12 +79,21 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatc
 		(
 			[
 				"git",
+				"check-ref-format",
+				"--branch",
+				"topic;literal",
+			],
+			{"capture_output": True, "cwd": str(repo_dir)},
+		),
+		(
+			[
+				"git",
 				"fetch",
 				"--depth=1",
 				"--no-tags",
 				"--",
 				"upstream",
-				"--option-shaped-ref",
+				"topic;literal",
 			],
 			{"cwd": str(repo_dir)},
 		),
@@ -79,8 +101,7 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatc
 			[
 				"git",
 				"show",
-				"--end-of-options",
-				"upstream/--option-shaped-ref:demo-app/__init__.py",
+				"refs/remotes/upstream/topic;literal:demo-app/__init__.py",
 			],
 			{
 				"capture_output": True,
@@ -89,6 +110,104 @@ def test_get_upstream_version_passes_branch_and_app_as_argv(tmp_path, monkeypatc
 			},
 		),
 	]
+
+
+@pytest.mark.parametrize(
+	"branch",
+	[
+		"--all",
+		"topic\nnext",
+		"HEAD^{tree}",
+		"topic:refs/heads/owned",
+		"topic..other",
+		"topic*glob",
+	],
+)
+def test_get_upstream_version_rejects_untrusted_ref_before_fetch_or_show(
+	tmp_path, monkeypatch, branch
+):
+	bench_root = tmp_path / "bench"
+	repo_dir = bench_root / "apps" / "demo-app"
+	repo_dir.mkdir(parents=True)
+	real_run_checked = app_utils.run_checked
+	calls = []
+
+	def validate_only(argv, **kwargs):
+		calls.append((argv, kwargs))
+		if argv[:3] != ["git", "check-ref-format", "--branch"]:
+			pytest.fail("invalid ref reached fetch/show")
+		return real_run_checked(argv, **kwargs)
+
+	monkeypatch.setattr(app_utils, "run_checked", validate_only)
+
+	with pytest.raises(
+		InvalidRemoteException,
+		match="^Failed to fetch from remote named upstream for demo-app$",
+	) as error:
+		app_utils.get_upstream_version(
+			"demo-app",
+			branch=branch,
+			bench_path=str(bench_root),
+		)
+
+	assert branch not in str(error.value)
+	assert calls == [
+		(
+			["git", "check-ref-format", "--branch", branch],
+			{"capture_output": True, "cwd": str(repo_dir)},
+		)
+	]
+
+
+def test_get_upstream_version_reads_validated_remote_ref_in_real_repository(tmp_path):
+	source = tmp_path / "upstream source"
+	package = source / "demo-app"
+	package.mkdir(parents=True)
+	(package / "__init__.py").write_text(
+		"__version__ = '16.0.0'\n", encoding="utf-8"
+	)
+	for argv in (
+		["git", "init"],
+		["git", "config", "user.email", "app-git-boundary@example.invalid"],
+		["git", "config", "user.name", "App Git Boundary Test"],
+		["git", "config", "commit.gpgsign", "false"],
+		["git", "add", "."],
+		["git", "commit", "-m", "test fixture"],
+		["git", "branch", "-M", "topic;literal"],
+	):
+		subprocess.run(
+			argv,
+			cwd=source,
+			capture_output=True,
+			check=True,
+			text=True,
+		)
+
+	bench_root = tmp_path / "bench with spaces"
+	repo_dir = bench_root / "apps" / "demo-app"
+	repo_dir.parent.mkdir(parents=True)
+	subprocess.run(
+		["git", "clone", str(source), str(repo_dir)],
+		capture_output=True,
+		check=True,
+		text=True,
+	)
+	subprocess.run(
+		["git", "remote", "rename", "origin", "upstream"],
+		cwd=repo_dir,
+		capture_output=True,
+		check=True,
+		text=True,
+	)
+
+	assert (
+		app_utils.get_upstream_version(
+			"demo-app",
+			branch="topic;literal",
+			bench_path=str(bench_root),
+		)
+		== "16.0.0"
+	)
 
 
 def test_bound_app_get_uses_complete_argv_and_never_bench_run(

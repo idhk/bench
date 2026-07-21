@@ -49,7 +49,7 @@ def _make_real_git_bench(test_root):
 		"a" * 64,
 	],
 )
-def test_update_apps_states_keeps_git_ref_in_one_argv_element(
+def test_update_apps_states_supports_legacy_git_and_keeps_ref_literal(
 	tmp_path, monkeypatch, commit_id
 ):
 	test_root = tmp_path.resolve(strict=True)
@@ -79,10 +79,18 @@ def test_update_apps_states_keeps_git_ref_in_one_argv_element(
 	)
 
 	calls = []
-	outputs = iter(["topic/ref-marker\n", f"{commit_id}\n"])
+	outputs = iter(["topic/ref-marker\n", "topic/ref-marker\n", f"{commit_id}\n"])
 
 	def fake_run_checked(argv, **kwargs):
 		calls.append((argv, kwargs))
+		if "--end-of-options" in argv:
+			result = subprocess.CompletedProcess(
+				argv,
+				129,
+				stdout="",
+				stderr="error: unknown option `end-of-options'",
+			)
+			raise ProcessExecutionError(result, argv)
 		return SimpleNamespace(stdout=next(outputs))
 
 	monkeypatch.setattr(bench_module, "run_checked", fake_run_checked, raising=False)
@@ -102,9 +110,17 @@ def test_update_apps_states_keeps_git_ref_in_one_argv_element(
 		(
 			[
 				"git",
+				"check-ref-format",
+				"--branch",
+				"topic/ref-marker",
+			],
+			{"capture_output": True, "cwd": str(app_path)},
+		),
+		(
+			[
+				"git",
 				"rev-parse",
 				"--verify",
-				"--end-of-options",
 				"topic/ref-marker^{commit}",
 			],
 			{"capture_output": True, "cwd": str(app_path)},
@@ -155,11 +171,12 @@ def test_update_apps_states_rejects_ambiguous_or_invalid_commit_output(
 	monkeypatch.setattr(
 		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
 	)
-	monkeypatch.setattr(
-		bench_module,
-		"run_checked",
-		lambda _argv, **_kwargs: SimpleNamespace(stdout=git_output),
-	)
+	def fake_run_checked(argv, **_kwargs):
+		if argv[:3] == ["git", "check-ref-format", "--branch"]:
+			return SimpleNamespace(stdout="topic/ref\n")
+		return SimpleNamespace(stdout=git_output)
+
+	monkeypatch.setattr(bench_module, "run_checked", fake_run_checked)
 
 	with pytest.raises(AppsStateInvariantError, match="object id"):
 		apps.update_apps_states(app_name="demo", branch="topic/ref")
@@ -194,7 +211,95 @@ def test_update_apps_states_resolves_commit_in_a_real_git_repository(
 	}
 
 
-def test_option_shaped_git_ref_fails_without_publishing_state(tmp_path, monkeypatch):
+def test_shell_metacharacter_git_ref_is_resolved_literally(tmp_path, monkeypatch):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root, app_path, sites_path, expected_commit = _make_real_git_bench(
+		test_root
+	)
+	subprocess.run(
+		["git", "branch", "topic;literal"],
+		cwd=app_path,
+		capture_output=True,
+		check=True,
+		text=True,
+	)
+	apps = BenchApps(SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
+		apps_txt=str(sites_path / "apps.txt"),
+	))
+	monkeypatch.setattr(
+		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
+	)
+
+	apps.update_apps_states(app_name="demo", branch="topic;literal")
+
+	assert apps.states["demo"]["resolution"] == {
+		"branch": "topic;literal",
+		"commit_hash": expected_commit,
+	}
+
+
+@pytest.mark.parametrize(
+	"branch",
+	["release-v1", "refs/tags/release-v1", "upstream/topic/ref"],
+)
+def test_named_git_ref_forms_keep_existing_resolution_semantics(
+	tmp_path, monkeypatch, branch
+):
+	test_root = tmp_path.resolve(strict=True)
+	bench_root, app_path, sites_path, expected_commit = _make_real_git_bench(
+		test_root
+	)
+	for argv in (
+		["git", "tag", "release-v1"],
+		[
+			"git",
+			"update-ref",
+			"refs/remotes/upstream/topic/ref",
+			"HEAD",
+		],
+	):
+		subprocess.run(
+			argv,
+			cwd=app_path,
+			capture_output=True,
+			check=True,
+			text=True,
+		)
+	apps = BenchApps(SimpleNamespace(
+		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
+		apps_txt=str(sites_path / "apps.txt"),
+	))
+	monkeypatch.setattr(
+		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
+	)
+
+	apps.update_apps_states(app_name="demo", branch=branch)
+
+	assert apps.states["demo"]["resolution"] == {
+		"branch": branch,
+		"commit_hash": expected_commit,
+	}
+
+
+@pytest.mark.parametrize(
+	"branch",
+	[
+		"--all",
+		"topic\nnext",
+		"HEAD^{tree}",
+		"topic:refs/heads/owned",
+		"topic..other",
+		"topic*glob",
+	],
+)
+def test_untrusted_git_ref_fails_without_publishing_state(
+	tmp_path, monkeypatch, branch
+):
 	test_root = tmp_path.resolve(strict=True)
 	bench_root, _app_path, sites_path, _commit_id = _make_real_git_bench(test_root)
 	states_path = sites_path / "apps.json"
@@ -207,10 +312,25 @@ def test_option_shaped_git_ref_fails_without_publishing_state(tmp_path, monkeypa
 	monkeypatch.setattr(
 		bench_module, "get_current_version", lambda _app, _bench: "1.0.0"
 	)
+	real_run_checked = bench_module.run_checked
+	calls = []
 
-	with pytest.raises(ProcessExecutionError):
-		apps.update_apps_states(app_name="demo", branch="--all")
+	def record_run_checked(argv, **kwargs):
+		calls.append((argv, kwargs))
+		return real_run_checked(argv, **kwargs)
 
+	monkeypatch.setattr(bench_module, "run_checked", record_run_checked)
+
+	with pytest.raises(AppsStateInvariantError, match="^Git branch name is invalid$") as error:
+		apps.update_apps_states(app_name="demo", branch=branch)
+
+	assert branch not in str(error.value)
+	assert calls == [
+		(
+			["git", "check-ref-format", "--branch", branch],
+			{"capture_output": True, "cwd": str(bench_root / "apps" / "demo")},
+		)
+	]
 	assert states_path.read_text(encoding="utf-8") == "{}"
 	assert not (sites_path / "apps.txt").exists()
 	assert not (sites_path / ".apps-state.pending.json").exists()

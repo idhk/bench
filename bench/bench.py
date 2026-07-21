@@ -35,7 +35,7 @@ from bench.utils.bench import (
 from bench.utils.render import job, step
 from bench.utils.app import get_app_name, get_current_version
 from bench.utils.paths import SafePath
-from bench.utils.process import run_checked
+from bench.utils.process import ProcessExecutionError, run_checked
 from bench.utils.state import (
 	AppsStateInvariantError,
 	AppsStateMutationToken,
@@ -61,6 +61,24 @@ def _parse_git_commit_id(output: str) -> str:
 			"Git commit resolution must return exactly one 40- or 64-hex object id"
 		)
 	return lines[0]
+
+
+def _validated_git_branch(branch: str, *, cwd: str) -> str:
+	if not isinstance(branch, str) or not branch:
+		raise AppsStateInvariantError("Git branch name is invalid")
+	if branch == "HEAD":
+		return branch
+	try:
+		result = run_checked(
+			["git", "check-ref-format", "--branch", branch],
+			capture_output=True,
+			cwd=cwd,
+		)
+	except ProcessExecutionError:
+		raise AppsStateInvariantError("Git branch name is invalid") from None
+	if result.stdout.splitlines() != [branch]:
+		raise AppsStateInvariantError("Git branch name is invalid")
+	return branch
 
 
 class Base:
@@ -332,12 +350,12 @@ class BenchApps(MutableSequence):
 						cwd=app_dir,
 					).stdout.rstrip()
 
+				branch = _validated_git_branch(branch, cwd=app_dir)
 				commit_result = run_checked(
 					[
 						"git",
 						"rev-parse",
 						"--verify",
-						"--end-of-options",
 						f"{branch}^{{commit}}",
 					],
 					capture_output=True,

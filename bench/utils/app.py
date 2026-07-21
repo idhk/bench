@@ -32,6 +32,19 @@ _DISTRIBUTION_NAME = re.compile(
 )
 
 
+def _validated_git_branch(branch: str, *, cwd: str) -> str:
+	if not isinstance(branch, str) or not branch:
+		raise ValueError("Git branch name is invalid")
+	result = run_checked(
+		["git", "check-ref-format", "--branch", branch],
+		capture_output=True,
+		cwd=cwd,
+	)
+	if result.stdout.splitlines() != [branch]:
+		raise ValueError("Git branch name is invalid")
+	return branch
+
+
 def is_version_upgrade(app="frappe", bench_path=".", branch=None):
 	upstream_version = get_upstream_version(app=app, branch=branch, bench_path=bench_path)
 
@@ -155,6 +168,7 @@ def get_upstream_version(app, branch=None, bench_path="."):
 		branch = get_current_branch(app, bench_path=bench_path)
 
 	try:
+		branch = _validated_git_branch(branch, cwd=repo_dir)
 		run_checked(
 			[
 				"git",
@@ -167,7 +181,7 @@ def get_upstream_version(app, branch=None, bench_path="."):
 			],
 			cwd=repo_dir,
 		)
-	except ProcessExecutionError:
+	except (ProcessExecutionError, ValueError):
 		raise InvalidRemoteException(
 			f"Failed to fetch from remote named upstream for {app}"
 		) from None
@@ -177,8 +191,7 @@ def get_upstream_version(app, branch=None, bench_path="."):
 			[
 				"git",
 				"show",
-				"--end-of-options",
-				f"upstream/{branch}:{app}/__init__.py",
+				f"refs/remotes/upstream/{branch}:{app}/__init__.py",
 			],
 			capture_output=True,
 			merge_stderr=True,
