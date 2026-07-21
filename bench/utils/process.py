@@ -37,6 +37,7 @@ _KNOWN_POSITIONAL_SECRETS = {
 }
 _CONFIG_PAIR_COMMAND = ("config", "set-common-config")
 _CONFIG_PAIR_OPTIONS = {"-c", "--config"}
+_URL_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 logger = logging.getLogger(PROJECT_NAME)
 
 
@@ -87,14 +88,15 @@ def _redact_query_like(value: str) -> str:
 
 
 def _redact_url(value: str) -> str:
-	if "://" not in value:
+	if not _URL_SCHEME_PREFIX.match(value):
 		return value
 	try:
 		parts = urlsplit(value)
+		hostname = parts.hostname
 	except ValueError:
-		return value
-	if not parts.scheme or not parts.netloc:
-		return value
+		return REDACTED
+	if not parts.scheme or not parts.netloc or not hostname:
+		return REDACTED
 
 	netloc = parts.netloc
 	if "@" in netloc:

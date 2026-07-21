@@ -213,6 +213,26 @@ def test_redact_argv_handles_unambiguous_url_components_without_mutating(
 	assert argv == original
 
 
+def test_redact_argv_fails_closed_for_malformed_urls_without_mutating_input():
+	argv = [
+		"git",
+		"clone",
+		"https://account:MALFORMED_URL_SECRET@[broken/repo",
+		"https:///repo?access_token=INCOMPLETE_AUTHORITY_SECRET",
+		"not a URL://ordinary argument",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"git",
+		"clone",
+		"<redacted>",
+		"<redacted>",
+		"not a URL://ordinary argument",
+	]
+	assert argv == original
+
+
 @pytest.mark.parametrize(
 	("argv", "expected"),
 	[
@@ -442,6 +462,37 @@ def test_run_checked_hides_marker_in_ambiguous_encoded_query(
 	assert marker not in rendered
 	assert "<redacted>" in rendered
 	assert failure.value.returncode == 5
+
+
+def test_run_checked_hides_marker_in_malformed_url(tmp_path, caplog, capsys):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "MALFORMED_URL_LOG_SECRET"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(6)",
+		f"https://account:{marker}@[broken/repo",
+	]
+	original = argv.copy()
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.cmd[-1] == "<redacted>"
+	assert argv == original
 
 
 def test_exec_cmd_compat_accepts_argv_and_preserves_env_mapping(tmp_path, monkeypatch):
