@@ -109,6 +109,13 @@ def _redact_query_like(value: str) -> str:
 
 
 def _redact_url(value: str) -> str:
+	prefix_length = 0
+	for character in value:
+		if not character.isspace() and unicodedata.category(character)[0] != "C":
+			break
+		prefix_length += 1
+	if prefix_length and _URL_SCHEME_PREFIX.match(value[prefix_length:]):
+		return REDACTED
 	if not _URL_SCHEME_PREFIX.match(value):
 		return value
 	try:

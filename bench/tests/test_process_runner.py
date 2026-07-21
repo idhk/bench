@@ -218,6 +218,41 @@ def test_redact_argv_handles_urls_environment_assignments_and_control_characters
 	]
 
 
+def test_redact_argv_fails_closed_for_prefixed_urls_and_escapes_non_urls():
+	argv = [
+		"tool",
+		" https://account:SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=SPACE_QUERY_MARKER",
+		"\thttps://account:TAB_AUTH_MARKER@example.invalid/repo"
+		"?token=TAB_QUERY_MARKER",
+		"\x1bhttps://account:ESC_AUTH_MARKER@example.invalid/repo"
+		"?token=ESC_QUERY_MARKER",
+		"\u2003https://account:UNICODE_SPACE_AUTH_MARKER@example.invalid/repo"
+		"?token=UNICODE_SPACE_QUERY_MARKER",
+		"\u200bhttps://account:FORMAT_AUTH_MARKER@example.invalid/repo"
+		"?token=FORMAT_QUERY_MARKER",
+		"https://account:STANDARD_AUTH_MARKER@example.invalid/repo"
+		"?token=STANDARD_QUERY_MARKER&view=summary",
+		"\x1bordinary\targument",
+		"\u200bordinary-format-argument",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"<redacted>",
+		"https://<redacted>@example.invalid/repo"
+		"?token=<redacted>&view=summary",
+		"\\x1bordinary\\targument",
+		"\\u200bordinary-format-argument",
+	]
+	assert argv == original
+
+
 def test_redact_argv_redacts_query_like_url_fragments_without_mutating_input():
 	argv = [
 		"tool",
@@ -656,6 +691,37 @@ def test_run_checked_hides_marker_for_compact_sensitive_suffix(
 		"raise SystemExit(9)",
 		"--dbrootpassword",
 		marker,
+	]
+	original = argv.copy()
+
+	with (
+		caplog.at_level(logging.DEBUG, logger=PROJECT_NAME),
+		pytest.raises(ProcessExecutionError) as failure,
+	):
+		run_checked(argv, cwd=test_root, capture_output=True, display=True)
+
+	captured = capsys.readouterr()
+	rendered = (
+		captured.out
+		+ captured.err
+		+ caplog.text
+		+ str(failure.value)
+		+ repr(failure.value)
+	)
+	assert marker not in rendered
+	assert "<redacted>" in rendered
+	assert failure.value.cmd[-1] == "<redacted>"
+	assert argv == original
+
+
+def test_run_checked_hides_marker_in_prefixed_url(tmp_path, caplog, capsys):
+	test_root = tmp_path.resolve(strict=True)
+	marker = "PREFIXED_URL_LOG_MARKER"
+	argv = [
+		sys.executable,
+		"-c",
+		"raise SystemExit(10)",
+		f"\u200bhttps://account:{marker}@example.invalid/repo?token={marker}",
 	]
 	original = argv.copy()
 
