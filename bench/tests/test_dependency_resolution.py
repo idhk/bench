@@ -83,6 +83,50 @@ def test_resolution_plan_traverses_shared_dependency_once(monkeypatch):
 	assert validated.count(("https://example.invalid/org/D.git", "main")) == 1
 
 
+def test_get_app_resolution_display_uses_canonical_safe_labels(
+	tmp_path, monkeypatch, capsys
+):
+	secret = "resolution-secret-marker"
+	root = tmp_path / "bench"
+	for relative in ("apps", "sites", "config", "logs", "config/pids"):
+		(root / relative).mkdir(parents=True, exist_ok=True)
+
+	class FakeApp:
+		def __init__(self, name, branch=None, bench=None, **_kwargs):
+			self.name = name
+			self.url = name
+			self.repo = self.app_name = "demo"
+			self.tag = branch
+			self.required_by = None
+			self.bench = bench
+
+	root_app = FakeApp(
+		f"https://oauth-user:{secret}@git.example.com/org/demo.git"
+	)
+	dependency = FakeApp(
+		f"https://oauth-user:{secret}@git.example.com/org/shared.git"
+	)
+	dependency.app_name = dependency.repo = "shared"
+	dependency.required_by = root_app.name
+	resolution = OrderedDict((app.app_name, app) for app in (dependency, root_app))
+	monkeypatch.setattr(app_module, "App", lambda *_args, **_kwargs: root_app)
+	monkeypatch.setattr(
+		app_module, "make_resolution_plan", lambda _app, _bench: resolution
+	)
+	monkeypatch.setattr(app_module, "install_resolved_deps", lambda *_args, **_kwargs: None)
+
+	app_module.get_app(
+		root_app.name,
+		bench_path=str(root),
+		resolve_deps=True,
+	)
+
+	rendered = capsys.readouterr().out
+	assert secret not in rendered
+	assert "shared" in rendered
+	assert "demo" in rendered
+
+
 def test_install_resolved_deps_consumes_dependency_first_order(tmp_path, monkeypatch):
 	root = tmp_path / "bench"
 	for relative in ("apps", "sites", "config", "logs", "config/pids"):

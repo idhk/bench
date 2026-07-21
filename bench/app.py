@@ -39,7 +39,7 @@ from bench.utils import (
 	use_uv,
 )
 from bench.utils.bench import build_assets, install_python_dev_dependencies
-from bench.utils.process import run_checked
+from bench.utils.process import redact_argv, run_checked
 from bench.utils.paths import SafePath, UnsafePathError
 from bench.utils.git import GitUrlParseError, parse_git_url
 from bench.utils.render import step
@@ -113,6 +113,20 @@ def _looks_like_remote_url(value: str) -> bool:
 	if scheme:
 		return candidate[: candidate.index(":")].casefold() != "file"
 	return bool(re.match(r"^[^/@\s]+@[^/:\s]+:", candidate))
+
+
+def _safe_app_label(app) -> str:
+	if isinstance(app, str):
+		try:
+			return parse_git_url(app).repository
+		except GitUrlParseError:
+			return redact_argv([app])[0]
+
+	for attribute in ("app_name", "repo"):
+		candidate = getattr(app, attribute, None)
+		if isinstance(candidate, str) and candidate:
+			return redact_argv([candidate])[0]
+	return "application"
 
 
 class AppMeta:
@@ -382,7 +396,8 @@ class App(AppMeta):
 		)
 		if not resolved and self.app_name != "frappe" and not ignore_resolution:
 			click.secho(
-				f"Ignoring dependencies of {self.name}. To install dependencies use --resolve-deps",
+				f"Ignoring dependencies of {_safe_app_label(self)}. "
+				"To install dependencies use --resolve-deps",
 				fg="yellow",
 			)
 
@@ -408,9 +423,13 @@ class App(AppMeta):
 	def uninstall(self, *, token):
 		self.bench.apps.validate_mutation_token(token=token)
 		if use_uv():
-			self.bench.run(f"uv pip uninstall {self.name} --python {self.bench.python}")
+			self.bench.run(
+				f"uv pip uninstall {self.app_name} --python {self.bench.python}"
+			)
 		else:
-			self.bench.run(f"{self.bench.python} -m pip uninstall -y {self.name}")
+			self.bench.run(
+				f"{self.bench.python} -m pip uninstall -y {self.app_name}"
+			)
 		self.bench.apps.validate_mutation_token(token=token)
 
 	def _get_dependencies(self):
@@ -426,7 +445,7 @@ class App(AppMeta):
 		self.bench.apps.validate_mutation_token(token=token)
 		self.bench.apps.sync(
 			app_dir=self.app_name,
-			app_name=self.name,
+			app_name=self.app_name,
 			branch=self.tag,
 			required=self.local_resolution,
 			token=token,
@@ -696,7 +715,7 @@ def validate_dependency(app: App, dep: str, req_version: str, throw=False) -> No
 		click.secho(
 			f"Installed frappe-dependency '{dep}' version '{dep_version}' "
 			f"does not satisfy required version '{req_version}'. "
-			f"App '{app.name}' might not work as expected.",
+			f"App '{_safe_app_label(app)}' might not work as expected.",
 			fg="yellow",
 		)
 		if throw:
@@ -823,7 +842,7 @@ def make_resolution_plan(app: App, bench: "Bench"):
 		for dependency in current_app._get_dependencies():
 			dep_app = App(dependency, bench=bench)
 			if dep_app.required_by is None:
-				dep_app.required_by = current_app.name
+				dep_app.required_by = _safe_app_label(current_app)
 			if dep_app.app_name not in direct_dependencies:
 				direct_dependencies.append(dep_app.app_name)
 			if dep_app.app_name in resolved:
@@ -921,9 +940,15 @@ def get_app(
 		resolution = make_resolution_plan(app, metadata_bench)
 		click.secho("Following apps will be installed", fg="bright_blue")
 		for idx, resolved_app in enumerate(resolution.values(), start=1):
+			resolved_label = _safe_app_label(resolved_app)
+			required_by = (
+				_safe_app_label(resolved_app.required_by)
+				if resolved_app.required_by
+				else None
+			)
 			print(
-				f"{idx}. {resolved_app.name} "
-				f"{f'(required by {resolved_app.required_by})' if resolved_app.required_by else ''}"
+				f"{idx}. {resolved_label} "
+				f"{f'(required by {required_by})' if required_by else ''}"
 			)
 
 		if "frappe" in resolution:
@@ -1111,7 +1136,9 @@ def install_resolved_deps(
 			if click.confirm(
 				f"Do you wish to clone and install the already installed {prefix}ompatible app"
 			):
-				click.secho(f"Removing installed app {app.name}", fg="yellow")
+				click.secho(
+					f"Removing installed app {_safe_app_label(app)}", fg="yellow"
+				)
 				app.remove(no_backup=True, token=token)
 			else:
 				continue

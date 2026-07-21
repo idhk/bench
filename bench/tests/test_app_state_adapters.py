@@ -1,8 +1,11 @@
+import json
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 import bench.app as app_module
+import bench.bench as bench_module
 from bench.app import App
 from bench.bench import Bench
 from bench.utils.app import get_app_name
@@ -24,6 +27,13 @@ def _app_bound_to(bench, name="demo"):
 	app.tag = "develop"
 	app.local_resolution = []
 	return app
+
+
+def _make_frappe_app(root, name):
+	package = root / "apps" / name / name
+	package.mkdir(parents=True)
+	for marker in ("hooks.py", "modules.txt", "patches.txt"):
+		(package / marker).write_text("", encoding="utf-8")
 
 
 def test_update_app_state_reuses_bound_bench_repository_and_token(
@@ -50,6 +60,66 @@ def test_update_app_state_reuses_bound_bench_repository_and_token(
 			"token": token,
 		}
 	]
+
+
+def test_update_app_state_publishes_canonical_name_without_authenticated_url(
+	tmp_path, monkeypatch
+):
+	secret = "manifest-secret-marker"
+	root = _bench_root(tmp_path)
+	_make_frappe_app(root, "frappe")
+	_make_frappe_app(root, "demo")
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__(
+		f"https://oauth-user:{secret}@git.example.com/org/demo.git",
+		bench=bench,
+	)
+	monkeypatch.setattr(bench_module, "get_current_version", lambda *_args: "1.0")
+	monkeypatch.setattr(bench_module, "is_git_repo", lambda _path: False)
+
+	with bench.apps.mutation() as token:
+		app.update_app_state(token=token)
+
+	apps_payload = (root / "sites" / "apps.txt").read_text(encoding="utf-8")
+	states_payload = (root / "sites" / "apps.json").read_text(encoding="utf-8")
+	assert apps_payload.splitlines() == ["frappe", "demo"]
+	assert list(json.loads(states_payload)) == ["frappe", "demo"]
+	assert secret not in apps_payload
+	assert secret not in states_payload
+	assert "https://" not in apps_payload
+
+
+def test_authenticated_url_is_not_rendered_or_used_as_package_label(
+	tmp_path, monkeypatch, capsys, caplog
+):
+	secret = "output-secret-marker"
+	root = _bench_root(tmp_path)
+	app_dir = root / "apps" / "demo"
+	app_dir.mkdir()
+	(app_dir / "pyproject.toml").write_text(
+		'[project]\nname = "demo"\n', encoding="utf-8"
+	)
+	bench = Bench.__wrapped__(str(root))
+	app = App.__wrapped__(
+		f"https://oauth-user:{secret}@git.example.com/org/demo.git",
+		bench=bench,
+	)
+	process_calls = []
+	monkeypatch.setattr(app_module, "install_app", lambda **_kwargs: None)
+	monkeypatch.setattr(
+		bench, "run", lambda command, **_kwargs: process_calls.append(command)
+	)
+	caplog.set_level(logging.DEBUG, logger=app_module.logger.name)
+
+	with bench.apps.mutation() as token:
+		app.install(token=token, restart_bench=False)
+		app.uninstall(token=token)
+
+	captured = capsys.readouterr()
+	rendered = captured.out + captured.err + caplog.text
+	assert secret not in rendered
+	assert all(secret not in command for command in process_calls)
+	assert "demo" in rendered
 
 
 def test_app_adapter_rejects_token_from_another_repository_same_path(tmp_path):
