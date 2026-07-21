@@ -132,5 +132,27 @@ jobs:
 
       - run: python -m unittest -v bench.tests.test_utils && python -m unittest -v bench.tests.test_init && python -m unittest -v bench.tests.test_completions
 
+      - name: Run explicit security regression suite
+        run: |
+          python -m pip install --no-cache-dir "pytest>=9,<10"
+          python -m pytest \
+            bench/tests/test_process_runner.py \
+            bench/tests/test_files.py \
+            bench/tests/test_paths.py \
+            bench/tests/test_git_urls.py \
+            bench/tests/test_exceptions.py \
+            bench/tests/test_bench_git_boundaries.py \
+            bench/tests/test_bench_paths.py \
+            bench/tests/test_state_consistency.py \
+            bench/tests/test_bench_app_mutation_owner.py \
+            bench/tests/test_cli_security.py \
+            bench/tests/test_init_rollback.py \
+            bench/tests/test_app_git_boundaries.py \
+            bench/tests/test_app_state_adapters.py \
+            bench/tests/test_app_paths.py \
+            bench/tests/test_dependency_resolution.py \
+            bench/tests/test_app_git_urls.py \
+            bench/tests/test_easy_install.py
+
       - uses: mxschmitt/action-tmate@v3
         if: ${{ failure() && contains( github.event.pull_request.labels.*.name, 'debug-gha') }}
