@@ -60,6 +60,28 @@ def _is_sensitive_name(name: str) -> bool:
 	)
 
 
+def _redact_fragment(fragment: str) -> str:
+	if not fragment:
+		return fragment
+	decoded = unquote_plus(fragment)
+	if "=" not in fragment:
+		return REDACTED if "=" in decoded else fragment
+	if decoded.count("&") != fragment.count("&") or decoded.count("=") != fragment.count("="):
+		return REDACTED
+
+	redacted_parts = []
+	for part in fragment.split("&"):
+		if "=" not in part:
+			return REDACTED
+		key, value = part.split("=", 1)
+		if not key:
+			return REDACTED
+		if _is_sensitive_name(unquote_plus(key)):
+			value = REDACTED
+		redacted_parts.append(f"{key}={value}")
+	return "&".join(redacted_parts)
+
+
 def _redact_url(value: str) -> str:
 	if "://" not in value:
 		return value
@@ -85,7 +107,7 @@ def _redact_url(value: str) -> str:
 		query_parts.append(query_part)
 
 	return urlunsplit(
-		(parts.scheme, netloc, parts.path, "&".join(query_parts), parts.fragment)
+		(parts.scheme, netloc, parts.path, "&".join(query_parts), _redact_fragment(parts.fragment))
 	)
 
 

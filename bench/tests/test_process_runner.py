@@ -38,6 +38,23 @@ def test_run_checked_preserves_argument_boundaries_and_captures_text(tmp_path):
 	assert json.loads(result.stdout) == [str(spaced_argument)]
 
 
+@pytest.mark.parametrize("runner", [run_process, run_checked])
+def test_process_runners_can_merge_captured_stderr_into_stdout(runner):
+	result = runner(
+		[
+			sys.executable,
+			"-c",
+			"import sys; print('stdout', flush=True); "
+			"print('stderr', file=sys.stderr, flush=True)",
+		],
+		capture_output=True,
+		merge_stderr=True,
+	)
+
+	assert result.stdout.splitlines() == ["stdout", "stderr"]
+	assert result.stderr is None
+
+
 def test_run_checked_copies_environment_with_caller_precedence(monkeypatch):
 	variable = "BENCH_TEST_PROCESS_ENV"
 	monkeypatch.setenv(variable, "parent-value")
@@ -106,6 +123,44 @@ def test_redact_argv_handles_urls_environment_assignments_and_control_characters
 		"https://<redacted>@git.example.invalid/org/repo.git"
 		"?token=<redacted>&view=summary",
 		"line one\\nline two\\r\\x1b",
+	]
+
+
+def test_redact_argv_redacts_query_like_url_fragments_without_mutating_input():
+	argv = [
+		"tool",
+		"https://example.invalid/org/repo.git#view=summary"
+		"&access_token=FRAGMENT_TOKEN&client_secret=FRAGMENT_SECRET"
+		"&note=line-one\nline-two",
+		"https://example.invalid/org/repo.git#release-notes",
+	]
+	original = argv.copy()
+
+	assert redact_argv(argv) == [
+		"tool",
+		"https://example.invalid/org/repo.git#view=summary"
+		"&access_token=<redacted>&client_secret=<redacted>"
+		"&note=line-oneline-two",
+		"https://example.invalid/org/repo.git#release-notes",
+	]
+	assert argv == original
+
+
+def test_redact_argv_fails_safe_for_ambiguous_fragments_but_keeps_plain_anchors():
+	argv = [
+		"tool",
+		"https://example.invalid/repo#access_token=VALUE_TO_HIDE&opaque",
+		"https://example.invalid/repo#view=summary&opaque",
+		"https://example.invalid/repo#access_token%3DVALUE_TO_HIDE",
+		"https://example.invalid/repo#section&subsection",
+	]
+
+	assert redact_argv(argv) == [
+		"tool",
+		"https://example.invalid/repo#<redacted>",
+		"https://example.invalid/repo#<redacted>",
+		"https://example.invalid/repo#<redacted>",
+		"https://example.invalid/repo#section&subsection",
 	]
 
 
