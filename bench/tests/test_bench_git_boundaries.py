@@ -9,21 +9,23 @@ def test_update_apps_states_keeps_git_ref_in_one_argv_element(tmp_path, monkeypa
 	test_root = tmp_path.resolve(strict=True)
 	bench_root = test_root / "bench"
 	app_path = bench_root / "apps" / "demo"
+	frappe_path = bench_root / "apps" / "frappe"
 	sites_path = bench_root / "sites"
-	app_path.mkdir(parents=True)
+	for name, path in (("demo", app_path), ("frappe", frappe_path)):
+		package_path = path / name
+		package_path.mkdir(parents=True)
+		for marker in ("hooks.py", "modules.txt", "patches.txt"):
+			(package_path / marker).write_text("", encoding="utf-8")
 	sites_path.mkdir()
 	(sites_path / "apps.json").write_text("{}", encoding="utf-8")
 	assert app_path.resolve(strict=True).is_relative_to(test_root)
 
-	apps = object.__new__(BenchApps)
-	apps.bench = SimpleNamespace(
+	apps = BenchApps(SimpleNamespace(
 		name=str(bench_root),
+		cwd=str(bench_root),
+		_root_argument=str(bench_root),
 		apps_txt=str(sites_path / "apps.txt"),
-	)
-	apps.apps_path = str(bench_root / "apps")
-	apps.states_path = str(sites_path / "apps.json")
-	apps.apps = ["demo"]
-	apps.states = {}
+	))
 
 	monkeypatch.setattr(bench_module, "is_git_repo", lambda _path: True)
 	monkeypatch.setattr(

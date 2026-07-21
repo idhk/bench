@@ -2,7 +2,6 @@
 from functools import lru_cache
 import os
 import shutil
-import json
 import sys
 import logging
 from typing import List, MutableSequence, TYPE_CHECKING, Union
@@ -36,6 +35,11 @@ from bench.utils.render import job, step
 from bench.utils.app import get_app_name, get_current_version
 from bench.utils.paths import SafePath
 from bench.utils.process import run_checked
+from bench.utils.state import (
+	AppsStateInvariantError,
+	AppsStateMutationToken,
+	AppsStateRepository,
+)
 from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 from bench.app import is_git_repo
 
@@ -207,17 +211,23 @@ class Bench(Base, Validator):
 class BenchApps(MutableSequence):
 	def __init__(self, bench: Bench):
 		self.bench = bench
-		self.states_path = os.path.join(self.bench.name, "sites", "apps.json")
-		self.apps_path = os.path.join(self.bench.name, "apps")
+		self.repository = AppsStateRepository(self.bench._root_argument)
+		self.states_path = os.fspath(self.repository.states_path)
+		self.apps_path = os.fspath(self.repository.apps_path)
 		self.initialize_apps()
 		self.set_states()
 
-	def set_states(self):
-		try:
-			with open(self.states_path) as f:
-				self.states = json.loads(f.read() or "{}")
-		except FileNotFoundError:
-			self.states = {}
+	def set_states(self, *, token: AppsStateMutationToken | None = None):
+		states = self.repository.read_states(token=token)
+		self._states_missing = states is None
+		self.states = {} if states is None else states
+
+	def mutation(self):
+		"""Return the outer app-state mutation context for adapter ownership."""
+		return self.repository.mutation()
+
+	def validate_mutation_token(self, *, token: AppsStateMutationToken) -> None:
+		self.repository.validate_token(token=token)
 
 	def update_apps_states(
 		self,
@@ -225,18 +235,39 @@ class BenchApps(MutableSequence):
 		app_name: Union[str, None] = None,
 		branch: Union[str, None] = None,
 		required: List = UNSET_ARG,
+		*,
+		token: AppsStateMutationToken | None = None,
+	):
+		if token is None:
+			with self.mutation() as owned_token:
+				return self.update_apps_states(
+					app_dir=app_dir,
+					app_name=app_name,
+					branch=branch,
+					required=required,
+					token=owned_token,
+				)
+		return self._sync_under_token(
+			app_dir=app_dir,
+			app_name=app_name,
+			branch=branch,
+			required=required,
+			token=token,
+		)
+
+	def _update_states_data(
+		self,
+		*,
+		app_dir: str = None,
+		app_name: Union[str, None] = None,
+		branch: Union[str, None] = None,
+		required: List = UNSET_ARG,
 	):
 		if required == UNSET_ARG:
 			required = []
-		if self.apps and not os.path.exists(self.states_path):
+		if self.apps and self._states_missing:
 			# idx according to apps listed in apps.txt (backwards compatibility)
 			# Keeping frappe as the first app.
-			if "frappe" in self.apps:
-				self.apps.remove("frappe")
-				self.apps.insert(0, "frappe")
-				with open(self.bench.apps_txt, "w") as f:
-					f.write("\n".join(self.apps))
-
 			print("Found existing apps updating states...")
 			for idx, app in enumerate(self.apps, start=1):
 				self.states[app] = {
@@ -286,8 +317,22 @@ class BenchApps(MutableSequence):
 				"version": version,
 			}
 
-		with open(self.states_path, "w") as f:
-			f.write(json.dumps(self.states, indent=4))
+		ordered_names = []
+		if "frappe" in self.states:
+			ordered_names.append("frappe")
+		ordered_names.extend(
+			app
+			for app in self.apps
+			if app != "frappe" and app in self.states
+		)
+		ordered_names.extend(app for app in self.states if app not in ordered_names)
+		ordered_states = {}
+		for idx, app in enumerate(ordered_names, start=1):
+			state = self.states[app]
+			if isinstance(state, dict):
+				state["idx"] = idx
+			ordered_states[app] = state
+		self.states = ordered_states
 
 	def sync(
 		self,
@@ -295,29 +340,70 @@ class BenchApps(MutableSequence):
 		app_dir: Union[str, None] = None,
 		branch: Union[str, None] = None,
 		required: List = UNSET_ARG,
+		*,
+		token: AppsStateMutationToken | None = None,
 	):
-		if required == UNSET_ARG:
-			required = []
-		self.initialize_apps()
-
-		with open(self.bench.apps_txt, "w") as f:
-			f.write("\n".join(self.apps))
-
-		self.update_apps_states(
-			app_name=app_name, app_dir=app_dir, branch=branch, required=required
+		if token is None:
+			with self.mutation() as owned_token:
+				return self.sync(
+					app_name=app_name,
+					app_dir=app_dir,
+					branch=branch,
+					required=required,
+					token=owned_token,
+				)
+		return self._sync_under_token(
+			app_name=app_name,
+			app_dir=app_dir,
+			branch=branch,
+			required=required,
+			token=token,
 		)
 
-	def initialize_apps(self):
+	def _sync_under_token(
+		self,
+		*,
+		app_name: Union[str, None] = None,
+		app_dir: Union[str, None] = None,
+		branch: Union[str, None] = None,
+		required: List = UNSET_ARG,
+		token: AppsStateMutationToken,
+	):
+		self.validate_mutation_token(token=token)
+		self.initialize_apps(require_frappe=True)
+		self.set_states(token=token)
+		self._update_states_data(
+			app_name=app_name,
+			app_dir=app_dir,
+			branch=branch,
+			required=required,
+		)
+		self.repository.publish(self.apps, self.states, token=token)
+		self._states_missing = False
+
+	def initialize_apps(self, *, require_frappe: bool = False):
 		try:
-			self.apps = [
+			apps = [
 				x
-				for x in os.listdir(os.path.join(self.bench.name, "apps"))
-				if is_frappe_app(os.path.join(self.bench.name, "apps", x))
+				for x in os.listdir(self.apps_path)
+				if is_frappe_app(os.path.join(self.apps_path, x))
 			]
-			self.apps.remove("frappe")
-			self.apps.insert(0, "frappe")
-		except (FileNotFoundError, ValueError):
+		except FileNotFoundError:
 			self.apps = []
+			return
+		if not apps:
+			self.apps = []
+			return
+		if "frappe" not in apps:
+			self.apps = []
+			if require_frappe:
+				raise AppsStateInvariantError(
+					"non-empty application tree does not contain frappe"
+				)
+			return
+		apps.remove("frappe")
+		apps.insert(0, "frappe")
+		self.apps = apps
 
 	def __getitem__(self, key):
 		"""retrieves an item by its index, key"""
