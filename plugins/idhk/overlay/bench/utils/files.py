@@ -31,6 +31,30 @@ class BenchFileLockTimeout(TimeoutError):
 		)
 
 
+def open_lock_file(path: Path, flags: int) -> int:
+	"""Use one parent spelling for flock on case-insensitive WSL mounts."""
+	if sys.platform != "linux" or "microsoft" not in os.uname().release.lower():
+		return os.open(path, flags, 0o600)
+
+	# DrvFS can give different flock domains to paths for the same inode.
+	# Fold only aliases of the original directory. Never create a lock in
+	# an unrelated lower-case directory on a case-sensitive filesystem.
+	parent = path.parent
+	folded = Path(str(parent).casefold())
+	if folded == parent:
+		return os.open(path, flags, 0o600)
+	try:
+		directory = os.open(folded, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH)
+	except (FileNotFoundError, NotADirectoryError, PermissionError):
+		return os.open(path, flags, 0o600)
+	try:
+		if not os.path.samestat(parent.lstat(), os.fstat(directory)):
+			return os.open(path, flags, 0o600)
+		return os.open(path.name, flags, 0o600, dir_fd=directory)
+	finally:
+		os.close(directory)
+
+
 def _regular_file_snapshot(path: Path) -> tuple[int, int, int] | None:
 	try:
 		metadata = path.lstat()
@@ -279,7 +303,7 @@ class BenchFileLock:
 		flags |= getattr(os, "O_CLOEXEC", 0)
 		flags |= getattr(os, "O_NOFOLLOW", 0)
 		try:
-			file_descriptor = os.open(self.lock_path, flags, 0o600)
+			file_descriptor = open_lock_file(self.lock_path, flags)
 		except OSError as error:
 			if error.errno == errno.ELOOP:
 				raise UnsafeFileTargetError(

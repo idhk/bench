@@ -2204,10 +2204,10 @@ index d7a9b4cc4d33893b294f52eb03fa0bce682b71ed..04e7372fe8125283f9120c2738c90c29
  
  	sys.excepthook = handle_exception
 diff --git a/bench/commands/make.py b/bench/commands/make.py
-index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0a6909962 100755
+index 9656711637eb0f22b43273602ed1d2114b5e85d9..370471d0f7d63c37132ffde6bc14d54e456503ff 100755
 --- a/bench/commands/make.py
 +++ b/bench/commands/make.py
-@@ -1,7 +1,347 @@
+@@ -1,6 +1,348 @@
 +# imports - standard imports
 +import errno
 +import hashlib
@@ -2221,7 +2221,9 @@ index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0
  # imports - third party imports
  import click
  
- 
++from bench.utils.files import open_lock_file
++
++
 +class _UnsafeInitLockError(RuntimeError):
 +	"""Raised when an init transaction lock cannot be trusted."""
 +
@@ -2385,7 +2387,7 @@ index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0
 +		flags |= getattr(os, "O_CLOEXEC", 0)
 +		flags |= getattr(os, "O_NOFOLLOW", 0)
 +		try:
-+			file_descriptor = os.open(self.lock_path, flags, 0o600)
++			file_descriptor = open_lock_file(self.lock_path, flags)
 +		except OSError as error:
 +			if error.errno == errno.ELOOP:
 +				raise _UnsafeInitLockError(
@@ -2551,11 +2553,10 @@ index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0
 +
 +	os.rmdir(safe_path.path)
 +
-+
+ 
  @click.command("init", help="Initialize a new bench instance in the specified path")
  @click.argument("path")
- @click.option(
-@@ -48,7 +388,7 @@ import click
+@@ -48,7 +390,7 @@ import click
  @click.option(
  	"--rollback/--no-rollback",
  	default=None,
@@ -2564,7 +2565,7 @@ index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0
  )
  def init(
  	path,
-@@ -68,55 +408,226 @@ def init(
+@@ -68,55 +410,226 @@ def init(
  	dev=False,
  	rollback=None,
  ):
