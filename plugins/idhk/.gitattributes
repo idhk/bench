@@ -1,0 +1,2 @@
+# Context lines in a unified diff start with a literal space.
+integration.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

@@ -636,3 +636,13 @@ def test_forced_uninstall_refreshes_stale_membership_before_removal(
 	assert list(
 		json.loads((root / "sites" / "apps.json").read_text(encoding="utf-8"))
 	) == ["frappe"]
+
+
+def test_initialize_apps_skips_dotted_worktrees(tmp_path):
+	root = _bench_root(tmp_path)
+	for name in ("frappe", "demo", "demo.worktree"):
+		_make_frappe_app(root, name)
+
+	apps = Bench.__wrapped__(str(root)).apps
+	apps.initialize_apps(require_frappe=True)
+	assert list(apps) == ["frappe", "demo"]

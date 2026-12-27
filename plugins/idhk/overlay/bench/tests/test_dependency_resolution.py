@@ -231,13 +231,20 @@ def test_get_app_resolution_display_uses_canonical_safe_labels(
 	monkeypatch.setattr(
 		app_module, "make_resolution_plan", lambda _app, _bench: resolution
 	)
-	monkeypatch.setattr(app_module, "install_resolved_deps", lambda *_args, **_kwargs: None)
+	calls = []
+	monkeypatch.setattr(
+		app_module, "install_resolved_deps", lambda *_args, **kwargs: calls.append(kwargs)
+	)
 
 	app_module.get_app(
 		root_app.name,
 		bench_path=str(root),
 		resolve_deps=True,
+		overwrite=True,
 	)
+	assert len(calls) == 1
+	assert calls[0]["overwrite"] is True
+	assert calls[0]["token"] is not None
 
 	rendered = capsys.readouterr().out
 	assert secret not in rendered

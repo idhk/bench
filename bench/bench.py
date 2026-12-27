@@ -1,8 +1,9 @@
 # imports - standard imports
+import subprocess
 from functools import lru_cache
 import os
-import re
 import shutil
+import json
 import sys
 import logging
 from typing import List, MutableSequence, TYPE_CHECKING, Union
@@ -34,14 +35,6 @@ from bench.utils.bench import (
 )
 from bench.utils.render import job, step
 from bench.utils.app import get_app_name, get_current_version
-from bench.utils.paths import SafePath
-from bench.utils.process import ProcessExecutionError, run_checked
-from bench.utils.state import (
-	AppsStateInvariantError,
-	AppsStateMutationToken,
-	AppsStateRepository,
-	AppsStateTokenError,
-)
 from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
 from bench.app import is_git_repo
 
@@ -50,35 +43,6 @@ if TYPE_CHECKING:
 	from bench.app import App
 
 logger = logging.getLogger(bench.PROJECT_NAME)
-
-_GIT_OBJECT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
-
-
-def _parse_git_commit_id(output: str) -> str:
-	lines = output.splitlines() if isinstance(output, str) else []
-	if len(lines) != 1 or _GIT_OBJECT_ID.fullmatch(lines[0]) is None:
-		raise AppsStateInvariantError(
-			"Git commit resolution must return exactly one 40- or 64-hex object id"
-		)
-	return lines[0]
-
-
-def _validated_git_branch(branch: str, *, cwd: str) -> str:
-	if not isinstance(branch, str) or not branch:
-		raise AppsStateInvariantError("Git branch name is invalid")
-	if branch == "HEAD":
-		return branch
-	try:
-		result = run_checked(
-			["git", "check-ref-format", "--branch", branch],
-			capture_output=True,
-			cwd=cwd,
-		)
-	except ProcessExecutionError:
-		raise AppsStateInvariantError("Git branch name is invalid") from None
-	if result.stdout.splitlines() != [branch]:
-		raise AppsStateInvariantError("Git branch name is invalid")
-	return branch
 
 
 class Base:
@@ -98,11 +62,6 @@ class Bench(Base, Validator):
 	def __init__(self, path):
 		self.name = path
 		self.cwd = os.path.abspath(path)
-		self._root_argument = (
-			os.fspath(path)
-			if os.path.isabs(path)
-			else os.path.join(os.getcwd(), os.fspath(path))
-		)
 		self.exists = is_bench_directory(self.name)
 
 		self.setup = BenchSetup(self)
@@ -136,34 +95,11 @@ class Bench(Base, Validator):
 
 	@property
 	def sites(self) -> List:
-		return self._discover_sites(self._safe_root())
-
-	def _safe_root(self) -> SafePath:
-		return SafePath.root_argument(self._root_argument)
-
-	def _discover_sites(self, root: SafePath) -> List:
-		root.revalidate()
-		sites = SafePath.child_component(root, "sites")
-		sites.revalidate()
 		return [
 			path
-			for path in os.listdir(sites.path)
-			if os.path.exists(sites.path / path / "site_config.json")
+			for path in os.listdir(os.path.join(self.name, "sites"))
+			if os.path.exists(os.path.join("sites", path, "site_config.json"))
 		]
-
-	def _validated_empty_drop_root(self) -> SafePath:
-		root = self._safe_root()
-		self._assert_drop_signature(root)
-		if self._discover_sites(root):
-			raise ValidationError("Cannot remove non-empty bench directory")
-		root.revalidate()
-		return root
-
-	@staticmethod
-	def _assert_drop_signature(root: SafePath) -> None:
-		root.revalidate()
-		if not is_bench_directory(root.path):
-			raise ValidationError("Bench directory changed before removal")
 
 	@property
 	def conf(self):
@@ -177,43 +113,30 @@ class Bench(Base, Validator):
 		self.setup.backups()
 
 	def drop(self):
-		root = self._validated_empty_drop_root()
-		self.teardown.backups(root)
-		self.teardown.dirs(root)
+		self.teardown.backups()
+		self.teardown.dirs()
 
 	def install(self, app, branch=None):
 		from bench.app import App
 
-		app = App(app, branch=branch, bench=self)
-		with self.apps.mutation() as token:
-			self.apps.add(app, token=token)
-			self.apps.sync(token=token)
+		app = App(app, branch=branch)
+		self.apps.append(app)
+		self.apps.sync()
 
 	def uninstall(self, app, no_backup=False, force=False):
 		if app == "frappe":
 			raise ValidationError("You cannot uninstall the app `frappe`")
 		from bench.app import App
 
-		with self.apps.mutation() as token:
-			self.apps.validate_mutation_token(token=token)
-			self.apps.initialize_apps(require_frappe=True)
-			self.apps.validate_mutation_token(token=token)
+		if not force:
+			self.validate_app_uninstall(app)
+		try:
+			self.apps.remove(App(app, bench=self, to_clone=False), no_backup=no_backup)
+		except InvalidRemoteException:
 			if not force:
-				try:
-					self.validate_app_uninstall(app)
-				finally:
-					self.apps.validate_mutation_token(token=token)
-			try:
-				self.apps.remove(
-					App(app, bench=self, to_clone=False),
-					no_backup=no_backup,
-					token=token,
-				)
-			except InvalidRemoteException:
-				if not force:
-					raise
+				raise
 
-			self.apps.sync(token=token)
+		self.apps.sync()
 		# self.build() - removed because it seems unnecessary
 		self.reload(_raise=False)
 
@@ -254,24 +177,17 @@ class Bench(Base, Validator):
 class BenchApps(MutableSequence):
 	def __init__(self, bench: Bench):
 		self.bench = bench
-		root_argument = getattr(self.bench, "_root_argument", self.bench.name)
-		self.repository = AppsStateRepository(root_argument)
-		self.states_path = os.fspath(self.repository.states_path)
-		self.apps_path = os.fspath(self.repository.apps_path)
+		self.states_path = os.path.join(self.bench.name, "sites", "apps.json")
+		self.apps_path = os.path.join(self.bench.name, "apps")
 		self.initialize_apps()
 		self.set_states()
 
-	def set_states(self, *, token: AppsStateMutationToken | None = None):
-		states = self.repository.read_states(token=token)
-		self._states_missing = states is None
-		self.states = {} if states is None else states
-
-	def mutation(self):
-		"""Return the outer app-state mutation context for adapter ownership."""
-		return self.repository.mutation()
-
-	def validate_mutation_token(self, *, token: AppsStateMutationToken) -> None:
-		self.repository.validate_token(token=token)
+	def set_states(self):
+		try:
+			with open(self.states_path) as f:
+				self.states = json.loads(f.read() or "{}")
+		except FileNotFoundError:
+			self.states = {}
 
 	def update_apps_states(
 		self,
@@ -279,44 +195,18 @@ class BenchApps(MutableSequence):
 		app_name: Union[str, None] = None,
 		branch: Union[str, None] = None,
 		required: List = UNSET_ARG,
-		*,
-		token: AppsStateMutationToken | None = None,
-	):
-		if token is None:
-			with self.mutation() as owned_token:
-				return self.update_apps_states(
-					app_dir=app_dir,
-					app_name=app_name,
-					branch=branch,
-					required=required,
-					token=owned_token,
-				)
-		return self._sync_under_token(
-			app_dir=app_dir,
-			app_name=app_name,
-			branch=branch,
-			required=required,
-			token=token,
-		)
-
-	def _update_states_data(
-		self,
-		*,
-		app_dir: str = None,
-		app_name: Union[str, None] = None,
-		branch: Union[str, None] = None,
-		required: List = UNSET_ARG,
 	):
 		if required == UNSET_ARG:
 			required = []
-		if app_name and app_name not in self.apps:
-			if app_name == "frappe":
-				self.apps.insert(0, app_name)
-			else:
-				self.apps.append(app_name)
-		if self.apps and self._states_missing:
+		if self.apps and not os.path.exists(self.states_path):
 			# idx according to apps listed in apps.txt (backwards compatibility)
 			# Keeping frappe as the first app.
+			if "frappe" in self.apps:
+				self.apps.remove("frappe")
+				self.apps.insert(0, "frappe")
+				with open(self.bench.apps_txt, "w") as f:
+					f.write("\n".join(self.apps))
+
 			print("Found existing apps updating states...")
 			for idx, app in enumerate(self.apps, start=1):
 				self.states[app] = {
@@ -344,24 +234,19 @@ class BenchApps(MutableSequence):
 			is_repo = is_git_repo(app_dir)
 			if is_repo:
 				if not branch:
-					branch = run_checked(
-						["git", "rev-parse", "--abbrev-ref", "HEAD"],
-						capture_output=True,
-						cwd=app_dir,
-					).stdout.rstrip()
+					branch = (
+						subprocess.check_output(
+							"git rev-parse --abbrev-ref HEAD", shell=True, cwd=app_dir
+						)
+						.decode("utf-8")
+						.rstrip()
+					)
 
-				branch = _validated_git_branch(branch, cwd=app_dir)
-				commit_result = run_checked(
-					[
-						"git",
-						"rev-parse",
-						"--verify",
-						f"{branch}^{{commit}}",
-					],
-					capture_output=True,
-					cwd=app_dir,
+				commit_hash = (
+					subprocess.check_output(f"git rev-parse {branch}", shell=True, cwd=app_dir)
+					.decode("utf-8")
+					.rstrip()
 				)
-				commit_hash = _parse_git_commit_id(commit_result.stdout)
 
 			self.states[app_name] = {
 				"is_repo": is_repo,
@@ -373,31 +258,8 @@ class BenchApps(MutableSequence):
 				"version": version,
 			}
 
-		for idx, app in enumerate(self.apps, start=1):
-			if app not in self.states:
-				self.states[app] = {
-					"resolution": {"commit_hash": None, "branch": None},
-					"required": required,
-					"idx": idx,
-					"version": get_current_version(app, self.bench.name),
-				}
-
-		ordered_names = []
-		if "frappe" in self.states:
-			ordered_names.append("frappe")
-		ordered_names.extend(
-			app
-			for app in self.apps
-			if app != "frappe" and app in self.states
-		)
-		ordered_names.extend(app for app in self.states if app not in ordered_names)
-		ordered_states = {}
-		for idx, app in enumerate(ordered_names, start=1):
-			state = self.states[app]
-			if isinstance(state, dict):
-				state["idx"] = idx
-			ordered_states[app] = state
-		self.states = ordered_states
+		with open(self.states_path, "w") as f:
+			f.write(json.dumps(self.states, indent=4))
 
 	def sync(
 		self,
@@ -405,74 +267,30 @@ class BenchApps(MutableSequence):
 		app_dir: Union[str, None] = None,
 		branch: Union[str, None] = None,
 		required: List = UNSET_ARG,
-		*,
-		token: AppsStateMutationToken | None = None,
 	):
-		if token is None:
-			with self.mutation() as owned_token:
-				return self.sync(
-					app_name=app_name,
-					app_dir=app_dir,
-					branch=branch,
-					required=required,
-					token=owned_token,
-				)
-		return self._sync_under_token(
-			app_name=app_name,
-			app_dir=app_dir,
-			branch=branch,
-			required=required,
-			token=token,
+		if required == UNSET_ARG:
+			required = []
+		self.initialize_apps()
+
+		with open(self.bench.apps_txt, "w") as f:
+			f.write("\n".join(self.apps))
+
+		self.update_apps_states(
+			app_name=app_name, app_dir=app_dir, branch=branch, required=required
 		)
 
-	def _sync_under_token(
-		self,
-		*,
-		app_name: Union[str, None] = None,
-		app_dir: Union[str, None] = None,
-		branch: Union[str, None] = None,
-		required: List = UNSET_ARG,
-		token: AppsStateMutationToken,
-	):
-		self.validate_mutation_token(token=token)
-		self.initialize_apps(require_frappe=True)
-		self.validate_mutation_token(token=token)
-		self.set_states(token=token)
-		self.validate_mutation_token(token=token)
-		self._update_states_data(
-			app_name=app_name,
-			app_dir=app_dir,
-			branch=branch,
-			required=required,
-		)
-		self.validate_mutation_token(token=token)
-		self.repository.publish(self.apps, self.states, token=token)
-		self._states_missing = False
-
-	def initialize_apps(self, *, require_frappe: bool = False):
+	def initialize_apps(self):
 		try:
-			apps = [
+			self.apps = [
 				x
-				for x in os.listdir(self.apps_path)
-				# Skip worktrees, as in upstream Bench.
-				if "." not in x and is_frappe_app(os.path.join(self.apps_path, x))
+				for x in os.listdir(os.path.join(self.bench.name, "apps"))
+				# Directories with "." in name are usually git worktrees, not apps
+				if "." not in x and is_frappe_app(os.path.join(self.bench.name, "apps", x))
 			]
-		except FileNotFoundError:
+			self.apps.remove("frappe")
+			self.apps.insert(0, "frappe")
+		except (FileNotFoundError, ValueError):
 			self.apps = []
-			return
-		if not apps:
-			self.apps = []
-			return
-		if "frappe" not in apps:
-			self.apps = []
-			if require_frappe:
-				raise AppsStateInvariantError(
-					"non-empty application tree does not contain frappe"
-				)
-			return
-		apps.remove("frappe")
-		apps.insert(0, "frappe")
-		self.apps = apps
 
 	def __getitem__(self, key):
 		"""retrieves an item by its index, key"""
@@ -497,59 +315,19 @@ class BenchApps(MutableSequence):
 		# TODO: fetch and install app to bench
 		self.apps.insert(key, value)
 
-	def add(self, app: "App", *, token: AppsStateMutationToken):
-		self.validate_mutation_token(token=token)
-		if getattr(app, "bench", None) is not self.bench:
-			raise AppsStateTokenError(
-				"application belongs to a different Bench instance"
-			)
-		try:
-			app.get(token=token)
-		finally:
-			self.validate_mutation_token(token=token)
-		try:
-			app.install(token=token)
-		finally:
-			self.validate_mutation_token(token=token)
-		if app.app_name not in self.apps:
-			try:
-				self.apps.append(app.app_name)
-			finally:
-				self.validate_mutation_token(token=token)
-			try:
-				self.apps.sort()
-			finally:
-				self.validate_mutation_token(token=token)
+	def add(self, app: "App"):
+		app.get()
+		app.install()
+		super().append(app.app_name)
+		self.apps.sort()
 
-	def remove(
-		self,
-		app: "App",
-		no_backup: bool = False,
-		*,
-		token: AppsStateMutationToken,
-	):
-		self.validate_mutation_token(token=token)
-		if getattr(app, "bench", None) is not self.bench:
-			raise AppsStateTokenError(
-				"application belongs to a different Bench instance"
-			)
-		try:
-			app.uninstall(token=token)
-		finally:
-			self.validate_mutation_token(token=token)
-		try:
-			app.remove(no_backup=no_backup, token=token)
-		finally:
-			self.validate_mutation_token(token=token)
-		try:
-			self.apps.remove(app.app_name)
-		finally:
-			self.validate_mutation_token(token=token)
+	def remove(self, app: "App", no_backup: bool = False):
+		app.uninstall()
+		app.remove(no_backup=no_backup)
+		super().remove(app.app_name)
 
 	def append(self, app: "App"):
-		with self.mutation() as token:
-			self.add(app, token=token)
-			self.sync(token=token)
+		return self.add(app)
 
 	def __repr__(self):
 		return self.__str__()
@@ -806,15 +584,8 @@ class BenchTearDown:
 	def __init__(self, bench):
 		self.bench = bench
 
-	def backups(self, root: SafePath = None):
-		root = root or self.bench._safe_root()
-		root.revalidate()
-		remove_backups_crontab(os.fspath(root.path))
+	def backups(self):
+		remove_backups_crontab(self.bench.name)
 
-	def dirs(self, root: SafePath = None):
-		root = root or self.bench._validated_empty_drop_root()
-		self.bench._assert_drop_signature(root)
-		if self.bench._discover_sites(root):
-			raise ValidationError("Cannot remove non-empty bench directory")
-		root.revalidate()
-		root.remove_tree()
+	def dirs(self):
+		shutil.rmtree(self.bench.name)

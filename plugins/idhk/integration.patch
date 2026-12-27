@@ -1,0 +1,3730 @@
+diff --git a/bench/app.py b/bench/app.py
+index cd67a709642b9fac4837e67a4c0e4bb6b85cbd9b..693cb9e8766f2b888930e27f29ce0b3a71089d50 100755
+--- a/bench/app.py
++++ b/bench/app.py
+@@ -2,19 +2,21 @@
+ import json
+ import logging
+ import os
++import posixpath
+ import re
+-import shutil
++import stat
+ import subprocess
+ import sys
+ import uuid
+ import tarfile
+ import typing
++import unicodedata
+ from collections import OrderedDict
+ from datetime import date
+ from functools import lru_cache
+ from pathlib import Path
+ from typing import Optional
+-from urllib.parse import urlparse
++from urllib.parse import unquote, urlparse
+ 
+ # imports - third party imports
+ import click
+@@ -23,6 +25,11 @@ import semantic_version as sv
+ 
+ # imports - module imports
+ import bench
++from bench.exceptions import (
++	CommandFailedError,
++	DependencyCycleError,
++	DependencyResolutionError,
++)
+ from bench.utils import (
+ 	UNSET_ARG,
+ 	fetch_details_from_tag,
+@@ -30,8 +37,8 @@ from bench.utils import (
+ 	get_available_folder_name,
+ 	get_bench_cache_path,
+ 	is_bench_directory,
+-	is_git_url,
+ 	is_valid_frappe_branch,
++	get_git_version,
+ 	log,
+ 	run_frappe_cmd,
+ 	get_file_md5,
+@@ -39,9 +46,13 @@ from bench.utils import (
+ )
+ from bench.utils.bench import (
+ 	build_assets,
++	get_env_cmd,
+ 	get_node_install_command,
+ 	install_python_dev_dependencies,
+ )
++from bench.utils.process import format_safe_exception, redact_argv, run_checked
++from bench.utils.paths import SafePath, UnsafePathError
++from bench.utils.git import GitUrlParseError, parse_git_url
+ from bench.utils.render import step
+ 
+ if typing.TYPE_CHECKING:
+@@ -50,6 +61,266 @@ if typing.TYPE_CHECKING:
+ 
+ logger = logging.getLogger(bench.PROJECT_NAME)
+ 
++_DISABLED_GIT_TRACE_ENV = {
++	"GIT_CURL_VERBOSE",
++	"GIT_TRACE",
++	"GIT_TRACE_CURL",
++	"GIT_TRACE_CURL_NO_DATA",
++	"GIT_TRACE_PACK_ACCESS",
++	"GIT_TRACE_PACKET",
++	"GIT_TRACE_PERFORMANCE",
++	"GIT_TRACE_SETUP",
++	"GIT_TRACE_SHALLOW",
++}
++
++_APP_CACHE_MEMBER_COUNT_LIMIT = 150_000
++_APP_CACHE_MEMBER_SIZE_LIMIT = 1_000_000_000
++
++
++def _require_directory(path: SafePath) -> SafePath:
++	if path.identity is None or not stat.S_ISDIR(path.identity.mode):
++		raise UnsafePathError(f"path must be a directory: {path.path}")
++	return path
++
++
++def _bench_root(bench_instance) -> SafePath:
++	root_argument = getattr(
++		bench_instance, "_root_argument", os.path.abspath(bench_instance.name)
++	)
++	return _require_directory(SafePath.root_argument(root_argument))
++
++
++def _bench_apps_root(bench_instance) -> SafePath:
++	return _require_directory(SafePath.child_component(_bench_root(bench_instance), "apps"))
++
++
++def _bench_uses_shallow_clone(bench_instance) -> bool:
++	from bench.config.common_site_config import get_config
++
++	root = _bench_root(bench_instance)
++	root.revalidate()
++	config = get_config(root.path)
++	if config and (
++		config.get("release_bench") or not config.get("shallow_clone")
++	):
++		return False
++	return get_git_version() > 1.9
++
++
++def _bound_bench_root(bench_instance, supplied_path=None) -> SafePath:
++	root = _bench_root(bench_instance)
++	if supplied_path is None or os.fspath(supplied_path) == os.fspath(
++		bench_instance.name
++	):
++		return root
++	try:
++		candidate = SafePath.root_argument(supplied_path)
++	except (OSError, UnsafePathError):
++		raise ValueError("bench_path must identify the supplied Bench") from None
++	if candidate.path != root.path:
++		raise ValueError("bench_path must identify the supplied Bench")
++	return root
++
++
++def _app_path_guard(
++	bench_instance,
++	app_name: str,
++	*,
++	must_exist: bool,
++	allow_leaf_symlink: bool = False,
++) -> SafePath:
++	return SafePath.child_component(
++		_bench_apps_root(bench_instance),
++		app_name,
++		must_exist=must_exist,
++		allow_leaf_symlink=allow_leaf_symlink,
++	)
++
++
++def _ensure_directory_component(anchor: SafePath, component: str) -> SafePath:
++	candidate = SafePath.child_component(anchor, component, must_exist=False)
++	if candidate.exists:
++		return _require_directory(candidate)
++	anchor.revalidate()
++	candidate.revalidate()
++	os.mkdir(candidate.path)
++	return _require_directory(SafePath.child_component(anchor, component))
++
++
++def _next_archive_path(anchor: SafePath, basename: str) -> SafePath:
++	for suffix in range(100):
++		component = basename if suffix == 0 else f"{basename}_{suffix}"
++		candidate = SafePath.child_component(anchor, component, must_exist=False)
++		if not candidate.exists:
++			return candidate
++	raise FileExistsError(f"No available archive path for {basename}")
++
++
++def _looks_like_remote_url(value: str) -> bool:
++	prefix_length = 0
++	for character in value:
++		if not character.isspace() and unicodedata.category(character)[0] != "C":
++			break
++		prefix_length += 1
++	candidate = value[prefix_length:]
++	scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", candidate)
++	if scheme:
++		return candidate[: candidate.index(":")].casefold() != "file"
++	return bool(re.match(r"^[^/@\s]+@[^/:\s]+:", candidate))
++
++
++def _app_cache_member_parts(value: str) -> tuple[str, ...]:
++	if (
++		not isinstance(value, str)
++		or not value
++		or value.startswith("/")
++		or "\\" in value
++		or any(
++			character == "\0" or unicodedata.category(character)[0] == "C"
++			for character in value
++		)
++	):
++		raise ValueError("App cache archive has an invalid layout")
++	candidate = value[:-1] if value.endswith("/") else value
++	parts = tuple(candidate.split("/"))
++	if not candidate or any(part in ("", ".", "..") for part in parts):
++		raise ValueError("App cache archive has an invalid layout")
++	return parts
++
++
++def _validate_app_cache_members(members, app_name: str) -> None:
++	member_count = 0
++	total_size = 0
++	for member in members:
++		member_count += 1
++		if member_count > _APP_CACHE_MEMBER_COUNT_LIMIT:
++			raise ValueError("App cache archive exceeds resource limits")
++		if not isinstance(member.size, int) or member.size < 0:
++			raise ValueError("App cache archive has an invalid layout")
++		total_size += member.size
++		if total_size > _APP_CACHE_MEMBER_SIZE_LIMIT:
++			raise ValueError("App cache archive exceeds resource limits")
++		parts = _app_cache_member_parts(member.name)
++		if parts[0] != app_name:
++			raise ValueError("App cache archive has an invalid layout")
++		if len(parts) == 1 and not member.isdir():
++			raise ValueError("App cache archive has an invalid layout")
++		if not (member.issym() or member.islnk()):
++			continue
++		if (
++			not isinstance(member.linkname, str)
++			or not member.linkname
++			or posixpath.isabs(member.linkname)
++			or "\\" in member.linkname
++			or any(
++				character == "\0" or unicodedata.category(character)[0] == "C"
++				for character in member.linkname
++			)
++		):
++			raise ValueError("App cache archive has an invalid layout")
++		if member.issym():
++			target = posixpath.normpath(
++				posixpath.join(posixpath.dirname(member.name), member.linkname)
++			)
++		else:
++			target = posixpath.normpath(member.linkname)
++		target_parts = _app_cache_member_parts(target)
++		if target_parts[0] != app_name:
++			raise ValueError("App cache archive has an invalid layout")
++	if member_count == 0:
++		raise ValueError("App cache archive has an invalid layout")
++
++
++def _file_url_path(value: str) -> str | None:
++	parts = urlparse(value)
++	if parts.scheme.casefold() != "file":
++		return None
++	if (
++		parts.params
++		or parts.query
++		or parts.fragment
++		or parts.username is not None
++		or parts.password is not None
++		or parts.hostname not in (None, "", "localhost")
++	):
++		raise GitUrlParseError("file URL is not an unambiguous local path")
++	path = unquote(parts.path)
++	if (
++		not path
++		or not os.path.isabs(path)
++		or any(
++			character == "\0" or unicodedata.category(character)[0] == "C"
++			for character in path
++		)
++	):
++		raise GitUrlParseError("file URL is not an unambiguous local path")
++	return os.path.abspath(path)
++
++
++def _file_remote_identity(
++	value: str, *, relative_to: str
++) -> tuple[str, str] | None:
++	path = _file_url_path(value)
++	if path is None:
++		if _looks_like_remote_url(value) or urlparse(value).scheme:
++			return None
++		if not value or any(
++			character == "\0" or unicodedata.category(character)[0] == "C"
++			for character in value
++		):
++			raise GitUrlParseError("local Git remote is not an unambiguous path")
++		path = (
++			os.path.abspath(value)
++			if os.path.isabs(value)
++			else os.path.abspath(os.path.join(relative_to, value))
++		)
++	repository = os.path.basename(os.path.normpath(path)).removesuffix(".git")
++	if not repository:
++		raise GitUrlParseError("file URL does not name a repository")
++	return os.path.basename(os.path.dirname(os.path.normpath(path))), repository
++
++
++def _safe_app_label(app) -> str:
++	if isinstance(app, str):
++		try:
++			return parse_git_url(app).repository
++		except GitUrlParseError:
++			return redact_argv([app])[0]
++
++	for attribute in ("app_name", "repo"):
++		candidate = getattr(app, attribute, None)
++		if isinstance(candidate, str) and candidate:
++			return redact_argv([candidate])[0]
++	return "application"
++
++
++def _git_env_without_tracing() -> dict[str, str]:
++	trace_names = _DISABLED_GIT_TRACE_ENV | {
++		name for name in os.environ if name.startswith("GIT_TRACE2")
++	}
++	return {name: "0" for name in trace_names}
++
++
++def _dependency_identity(app) -> tuple:
++	ref = getattr(app, "tag", None) or getattr(app, "branch", None)
++	if (
++		(getattr(app, "on_disk", False) or getattr(app, "from_apps", False))
++		and getattr(app, "git_url", None) is None
++	):
++		return ("local", os.path.realpath(os.fspath(app.mount_path)), ref)
++	namespace = tuple(getattr(app, "namespace", ()))
++	if not namespace:
++		org = getattr(app, "org", "")
++		namespace = tuple(component for component in str(org).split("/") if component)
++	return (
++		"remote",
++		str(getattr(app, "remote_server", "")).casefold(),
++		getattr(app, "remote_port", None),
++		namespace,
++		getattr(app, "repo", None),
++		ref,
++	)
++
+ 
+ class AppMeta:
+ 	def __init__(self, name: str, branch: str | None = None, to_clone: bool = True):
+@@ -68,8 +339,19 @@ class AppMeta:
+ 		class Healthcare(AppConfig):
+ 				dependencies = [{"frappe/erpnext": "~15.0.0"}]
+ 		"""
+-		self.name = name.rstrip("/")
++		self.git_url = None
++		self._git_url_error = None
++		try:
++			self.git_url = parse_git_url(name)
++		except GitUrlParseError as error:
++			if _looks_like_remote_url(name):
++				self._git_url_error = error
++		self.name = self.git_url.original if self.git_url else name.rstrip("/")
+ 		self.remote_server = "github.com"
++		self.remote_port = None
++		self.remote_user = None
++		self.remote_scheme = "https"
++		self.namespace = ()
+ 		self.to_clone = to_clone
+ 		self.on_disk = False
+ 		self.use_ssh = False
+@@ -78,37 +360,71 @@ class AppMeta:
+ 		self.branch = branch
+ 		self.app_name = None
+ 		self.git_repo = None
+-		self.is_repo = (
+-			is_git_repo(app_path=get_repo_dir(self.name))
+-			if os.path.exists(get_repo_dir(self.name))
+-			else True
+-		)
+-		self.mount_path = os.path.abspath(
++		file_path = _file_url_path(self.name)
++		self.mount_path = file_path or os.path.abspath(
+ 			os.path.join(urlparse(self.name).netloc, urlparse(self.name).path)
+ 		)
++		self._bound_app_guard = None
++		bench_instance = getattr(self, "bench", None)
++		bound_component = False
++		if bench_instance is not None:
++			try:
++				candidate = _app_path_guard(
++					bench_instance,
++					self.name,
++					must_exist=False,
++					allow_leaf_symlink=True,
++				)
++			except (OSError, UnsafePathError):
++				pass
++			else:
++				bound_component = True
++				if candidate.exists:
++					candidate.revalidate()
++					self._bound_app_guard = candidate
++					self.mount_path = str(candidate.path)
++		if self._bound_app_guard is not None:
++			self.is_repo = is_git_repo(app_path=self.mount_path)
++		elif bench_instance is not None and bound_component:
++			self.is_repo = True
++		else:
++			legacy_repo_dir = get_repo_dir(self.name)
++			self.is_repo = (
++				is_git_repo(app_path=legacy_repo_dir)
++				if os.path.exists(legacy_repo_dir)
++				else True
++			)
+ 		self.setup_details()
+ 
+ 	def setup_details(self):
+ 		# support for --no-git
+ 		if not self.is_repo:
+-			self.repo = self.app_name = self.name
++			if self._bound_app_guard is not None:
++				self.from_apps = True
++				self.repo = self.app_name = self._bound_app_guard.path.name
++			else:
++				self.repo = self.app_name = self.name
+ 			return
+ 		# fetch meta from installed apps
+-		if self.bench and os.path.exists(os.path.join(self.bench.name, "apps", self.name)):
+-			self.mount_path = os.path.join(self.bench.name, "apps", self.name)
++		if self._bound_app_guard is not None:
++			self._bound_app_guard.revalidate()
++			self.mount_path = str(self._bound_app_guard.path)
+ 			self.from_apps = True
+ 			self._setup_details_from_mounted_disk()
+ 
++		# fetch meta for repo from remote git server - traditional get-app url
++		elif self.git_url is not None:
++			self.is_url = True
++			self.__setup_details_from_git()
++
++		elif self._git_url_error is not None:
++			raise self._git_url_error from None
++
+ 		# fetch meta for repo on mounted disk
+ 		elif os.path.exists(self.mount_path):
+ 			self.on_disk = True
+ 			self._setup_details_from_mounted_disk()
+ 
+-		# fetch meta for repo from remote git server - traditional get-app url
+-		elif is_git_url(self.name):
+-			self.is_url = True
+-			self.__setup_details_from_git()
+-
+ 		# fetch meta from new styled name tags & first party apps on github
+ 		else:
+ 			self._setup_details_from_name_tag()
+@@ -122,7 +438,17 @@ class AppMeta:
+ 		# If app is a git repo
+ 		self.git_repo = git.Repo(self.mount_path)
+ 		try:
+-			self.__setup_details_from_git(self.git_repo.remotes[0].url)
++			remote_url = self.git_repo.remotes[0].url
++			try:
++				self.__setup_details_from_git(remote_url)
++			except GitUrlParseError:
++				file_identity = _file_remote_identity(
++					remote_url, relative_to=self.mount_path
++				)
++				if file_identity is None:
++					raise
++				self.org, self.repo = file_identity
++				self.tag = self.branch
+ 			if not (self.branch or self.tag):
+ 				self.tag = self.branch = self.git_repo.active_branch.name
+ 		except IndexError:
+@@ -135,25 +461,35 @@ class AppMeta:
+ 	def _setup_details_from_name_tag(self):
+ 		using_cached = bool(self.cache_key)
+ 		self.org, self.repo, self.tag = fetch_details_from_tag(self.name, using_cached)
++		self.namespace = tuple(
++			component for component in self.org.split("/") if component
++		)
+ 		self.tag = self.tag or self.branch
+ 
+ 	def __setup_details_from_git(self, url=None):
+-		name = url if url else self.name
+-		if name.startswith("git@") or name.startswith("ssh://"):
+-			self.use_ssh = True
+-			_first_part, _second_part = name.rsplit(":", 1)
+-			self.remote_server = _first_part.split("@")[-1]
+-			self.org, _repo = _second_part.rsplit("/", 1)
+-		else:
+-			protocal = "https://" if "https://" in name else "http://"
+-			self.remote_server, self.org, _repo = name.replace(protocal, "").rsplit("/", 2)
+-
++		parsed = parse_git_url(url) if url is not None else self.git_url
++		if parsed is None:
++			raise GitUrlParseError("Git URL metadata is unavailable")
++		self.git_url = parsed
++		self.remote_server = parsed.remote.host
++		self.remote_port = parsed.remote.port
++		self.remote_user = parsed.remote.user
++		self.remote_scheme = parsed.remote.scheme
++		self.namespace = parsed.namespace
++		self.org = "/".join(parsed.namespace)
++		self.use_ssh = parsed.form == "scp" or parsed.remote.scheme == "ssh"
+ 		self.tag = self.branch
+-		self.repo = _repo.split(".")[0]
++		self.repo = parsed.repository
+ 
+ 	@property
+ 	def url(self):
+-		if self.is_url or self.from_apps or self.on_disk:
++		if self.is_url:
++			return self.git_url.original
++
++		if self.on_disk:
++			return self.mount_path
++
++		if self.from_apps:
+ 			return self.name
+ 
+ 		if self.use_ssh:
+@@ -162,10 +498,21 @@ class AppMeta:
+ 		return self.get_http_url()
+ 
+ 	def get_http_url(self):
+-		return f"https://{self.remote_server}/{self.org}/{self.repo}.git"
++		host = f"[{self.remote_server}]" if ":" in self.remote_server else self.remote_server
++		port = f":{self.remote_port}" if self.remote_port is not None else ""
++		return f"https://{host}{port}/{self.org}/{self.repo}.git"
+ 
+ 	def get_ssh_url(self):
+-		return f"git@{self.remote_server}:{self.org}/{self.repo}.git"
++		user = self.remote_user or "git"
++		if self.remote_port is not None or ":" in self.remote_server:
++			host = (
++				f"[{self.remote_server}]"
++				if ":" in self.remote_server
++				else self.remote_server
++			)
++			port = f":{self.remote_port}" if self.remote_port is not None else ""
++			return f"ssh://{user}@{host}{port}/{self.org}/{self.repo}.git"
++		return f"{user}@{self.remote_server}:{self.org}/{self.repo}.git"
+ 
+ 
+ @lru_cache(maxsize=None)
+@@ -189,48 +536,75 @@ class App(AppMeta):
+ 		super().__init__(name, branch, *args, **kwargs)
+ 
+ 	@step(title="Fetching App {repo}", success="App {repo} Fetched")
+-	def get(self):
+-		branch = f"--branch {self.tag}" if self.tag else ""
+-		shallow = "--depth 1" if self.bench.shallow_clone else ""
++	def get(self, *, token):
++		self.bench.apps.validate_mutation_token(token=token)
++		apps_root = _bench_apps_root(self.bench)
+ 
+ 		if not self.soft_link:
+-			cmd = "git clone"
+-			args = f"{self.url} {branch} {shallow} --origin upstream"
++			argv = ["git", "clone"]
++			if self.tag:
++				argv.extend(["--branch", self.tag])
++			if _bench_uses_shallow_clone(self.bench):
++				argv.extend(["--depth", "1"])
++			argv.extend(["--origin", "upstream", "--", self.url])
+ 		else:
+-			cmd = "ln -s"
+-			args = f"{self.name}"
++			argv = ["ln", "-s", "--", self.mount_path]
+ 
+ 		fetch_txt = f"Getting {self.repo}"
+ 		click.secho(fetch_txt, fg="yellow")
+-		logger.log(fetch_txt)
++		logger.info(fetch_txt)
+ 
+-		self.bench.run(
+-			f"{cmd} {args}",
+-			cwd=os.path.join(self.bench.name, "apps"),
+-		)
++		try:
++			run_checked(
++				argv,
++				cwd=apps_root.path,
++				env=_git_env_without_tracing() if not self.soft_link else None,
++				capture_output=True,
++				display=True,
++			)
++		except Exception as error:
++			raise CommandFailedError(
++				f"App fetch failed: {format_safe_exception(error)}"
++			) from None
++		finally:
++			self.bench.apps.validate_mutation_token(token=token)
+ 
+ 	@step(title="Archiving App {repo}", success="App {repo} Archived")
+-	def remove(self, no_backup: bool = False):
+-		active_app_path = os.path.join("apps", self.app_name)
++	def remove(self, no_backup: bool = False, *, token):
++		self.bench.apps.validate_mutation_token(token=token)
++		active_app = _app_path_guard(
++			self.bench,
++			self.app_name,
++			must_exist=True,
++			allow_leaf_symlink=True,
++		)
+ 
+-		if no_backup:
+-			if not os.path.islink(active_app_path):
+-				shutil.rmtree(active_app_path)
+-			else:
+-				os.remove(active_app_path)
+-			log(f"App deleted from {active_app_path}")
++		if active_app.leaf_is_symlink:
++			active_app.unlink_leaf()
++			log(f"App deleted from apps/{self.app_name}")
++		elif no_backup:
++			active_app.remove_tree()
++			log(f"App deleted from apps/{self.app_name}")
+ 		else:
+-			archived_path = os.path.join("archived", "apps")
+-			archived_name = get_available_folder_name(
+-				f"{self.app_name}-{date.today()}", archived_path
++			root = _bench_root(self.bench)
++			archived_root = _ensure_directory_component(root, "archived")
++			archived_apps = _ensure_directory_component(archived_root, "apps")
++			archived_app = _next_archive_path(
++				archived_apps,
++				f"{self.app_name}-{date.today()}",
++			)
++			active_app.revalidate()
++			archived_apps.revalidate()
++			archived_app.revalidate()
++			os.rename(active_app.path, archived_app.path)
++			log(
++				f"App moved from apps/{self.app_name} "
++				f"to archived/apps/{archived_app.path.name}"
+ 			)
+-			archived_app_path = os.path.join(archived_path, archived_name)
+-
+-			shutil.move(active_app_path, archived_app_path)
+-			log(f"App moved from {active_app_path} to {archived_app_path}")
+ 
+ 		self.from_apps = False
+ 		self.on_disk = False
++		self.bench.apps.validate_mutation_token(token=token)
+ 
+ 	@step(title="Installing App {repo}", success="App {repo} Installed")
+ 	def install(
+@@ -241,67 +615,95 @@ class App(AppMeta):
+ 		restart_bench=True,
+ 		ignore_resolution=False,
+ 		using_cached=False,
++		*,
++		token=None,
+ 	):
+ 		import bench.cli
+ 		from bench.utils.app import get_app_name
+ 
++		if token is None:
++			with self.bench.apps.mutation() as owned_token:
++				return self.install(
++					skip_assets=skip_assets,
++					verbose=verbose,
++					resolved=resolved,
++					restart_bench=restart_bench,
++					ignore_resolution=ignore_resolution,
++					using_cached=using_cached,
++					token=owned_token,
++				)
++		self.bench.apps.validate_mutation_token(token=token)
++
+ 		self.validate_app_dependencies()
+ 
+ 		verbose = bench.cli.verbose or verbose
+-		app_name = get_app_name(self.bench.name, self.app_name)
++		bench_root = _bench_root(self.bench)
++		app_name = get_app_name(
++			str(bench_root.path),
++			self.app_name,
++			bench_apps=self.bench.apps,
++			token=token,
++		)
+ 		if not resolved and self.app_name != "frappe" and not ignore_resolution:
+ 			click.secho(
+-				f"Ignoring dependencies of {self.name}. To install dependencies use --resolve-deps",
++				f"Ignoring dependencies of {_safe_app_label(self)}. "
++				"To install dependencies use --resolve-deps",
+ 				fg="yellow",
+ 			)
+ 
+ 		install_app(
+ 			app=app_name,
+ 			tag=self.tag,
+-			bench_path=self.bench.name,
++			bench_path=str(bench_root.path),
+ 			verbose=verbose,
+ 			skip_assets=skip_assets,
+ 			restart_bench=restart_bench,
+ 			resolution=self.local_resolution,
+ 			using_cached=using_cached,
++			bench=self.bench,
++			token=token,
+ 		)
+ 
+ 	@step(title="Cloning and installing {repo}", success="App {repo} Installed")
+-	def install_resolved_apps(self, *args, **kwargs):
+-		self.get()
+-		self.install(*args, **kwargs, resolved=True)
++	def install_resolved_apps(self, *args, token, **kwargs):
++		self.get(token=token)
++		self.install(*args, **kwargs, resolved=True, token=token)
+ 
+ 	@step(title="Uninstalling App {repo}", success="App {repo} Uninstalled")
+-	def uninstall(self):
++	def uninstall(self, *, token):
++		self.bench.apps.validate_mutation_token(token=token)
++		bench_root = _bench_root(self.bench)
++		bench_path = str(bench_root.path)
++		python = get_env_cmd("python", bench_path=bench_path)
+ 		if use_uv():
+-			self.bench.run(f"uv pip uninstall {self.name} --python {self.bench.python}")
++			self.bench.run(
++				f"uv pip uninstall {self.app_name} --python {python}",
++				cwd=bench_path,
++			)
+ 		else:
+-			self.bench.run(f"{self.bench.python} -m pip uninstall -y {self.name}")
++			self.bench.run(
++				f"{python} -m pip uninstall -y {self.app_name}",
++				cwd=bench_path,
++			)
++		self.bench.apps.validate_mutation_token(token=token)
+ 
+ 	def _get_dependencies(self):
+ 		from bench.utils.app import get_required_deps, required_apps_from_hooks
+ 
+ 		if self.on_disk:
+ 			required_deps = os.path.join(self.mount_path, self.app_name, "hooks.py")
+-			try:
+-				return required_apps_from_hooks(required_deps, local=True)
+-			except IndexError:
+-				return []
+-		try:
+-			required_deps = get_required_deps(self.org, self.repo, self.tag or self.branch)
+-			return required_apps_from_hooks(required_deps)
+-		except Exception:
+-			return []
+-
+-	def update_app_state(self):
+-		from bench.bench import Bench
++			return required_apps_from_hooks(required_deps, local=True)
++		required_deps = get_required_deps(self.org, self.repo, self.tag or self.branch)
++		return required_apps_from_hooks(required_deps)
+ 
+-		bench = Bench(self.bench.name)
+-		bench.apps.sync(
++	def update_app_state(self, *, token):
++		self.bench.apps.validate_mutation_token(token=token)
++		self.bench.apps.sync(
+ 			app_dir=self.app_name,
+-			app_name=self.name,
++			app_name=self.app_name,
+ 			branch=self.tag,
+ 			required=self.local_resolution,
++			token=token,
+ 		)
+ 
+ 	def get_pyproject(self) -> Optional[dict]:
+@@ -310,8 +712,14 @@ class App(AppMeta):
+ 		if self.pyproject:
+ 			return self.pyproject
+ 
+-		apps_path = os.path.join(os.path.abspath(self.bench.name), "apps")
+-		pyproject_path = os.path.join(apps_path, self.app_name, "pyproject.toml")
++		app_path = _app_path_guard(
++			self.bench,
++			self.app_name,
++			must_exist=False,
++			allow_leaf_symlink=True,
++		)
++		app_path.revalidate()
++		pyproject_path = app_path.path / "pyproject.toml"
+ 		self.pyproject = get_pyproject(pyproject_path)
+ 		return self.pyproject
+ 
+@@ -345,7 +753,12 @@ class App(AppMeta):
+ 	"""
+ 
+ 	def get_app_path(self) -> Path:
+-		return Path(self.bench.name) / "apps" / self.app_name
++		return _app_path_guard(
++			self.bench,
++			self.app_name,
++			must_exist=False,
++			allow_leaf_symlink=True,
++		).path
+ 
+ 	def get_app_cache_temp_path(self, is_compressed=False) -> Path:
+ 		cache_path = get_bench_cache_path("apps")
+@@ -362,49 +775,100 @@ class App(AppMeta):
+ 
+ 		return temp_path.with_name(tarfile_name)
+ 
+-	def get_cached(self) -> bool:
++	def get_cached(self, *, token) -> bool:
++		self.bench.apps.validate_mutation_token(token=token)
+ 		if not self.cache_key:
+ 			return False
+ 
+ 		if not (cache_path := validate_cache_and_get_path(self.app_name, self.cache_key)):
+ 			return False
+ 
+-		app_path = self.get_app_path()
+-		if app_path.is_dir():
+-			shutil.rmtree(app_path)
+-
+-		click.secho(
+-			f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
+-		)
+-
+ 		mode = "r:gz" if cache_path.suffix.endswith(".tgz") else "r"
+-		with tarfile.open(cache_path, mode) as tar:
+-			extraction_filter = get_app_cache_extract_filter(count_threshold=150_000)
+-			try:
+-				tar.extractall(app_path.parent, filter=extraction_filter)
++		apps_touched = False
++		try:
++			app_guard = _app_path_guard(
++				self.bench,
++				self.app_name,
++				must_exist=False,
++				allow_leaf_symlink=True,
++			)
++			with tarfile.open(cache_path, mode) as tar:
++				members = tar.getmembers()
++				_validate_app_cache_members(members, self.app_name)
++				self.bench.apps.validate_mutation_token(token=token)
++				if app_guard.exists:
++					if app_guard.leaf_is_symlink:
++						app_guard.unlink_leaf()
++					else:
++						_require_directory(app_guard).remove_tree()
++				apps_touched = True
++
++				click.secho(
++					f"Bench app-cache: extracting {self.app_name} from {cache_path.as_posix()}",
++				)
++				extraction_filter = get_app_cache_extract_filter(
++					count_threshold=_APP_CACHE_MEMBER_COUNT_LIMIT,
++					size_threshold=_APP_CACHE_MEMBER_SIZE_LIMIT,
++				)
++				apps_root = _bench_apps_root(self.bench)
++				apps_root.revalidate()
++				tar.extractall(
++					apps_root.path,
++					members=members,
++					filter=extraction_filter,
++				)
++				extracted_app = _require_directory(
++					_app_path_guard(self.bench, self.app_name, must_exist=True)
++				)
++				extracted_app.revalidate()
+ 				click.secho(
+ 					f"Bench app-cache: extraction succeeded for {self.app_name}",
+ 					fg="green",
+ 				)
+-			except Exception:
+-				message = f"Bench app-cache: extraction failed for {self.app_name}"
+-				click.secho(
+-					message,
+-					fg="yellow",
++		except Exception:
++			message = f"Bench app-cache: extraction failed for {self.app_name}"
++			click.secho(
++				message,
++				fg="yellow",
++			)
++			logger.warning(message)
++			if apps_touched:
++				failed_app = _app_path_guard(
++					self.bench,
++					self.app_name,
++					must_exist=False,
++					allow_leaf_symlink=True,
+ 				)
+-				logger.exception(message)
+-				shutil.rmtree(app_path)
+-				return False
++				if failed_app.exists:
++					if failed_app.leaf_is_symlink:
++						failed_app.unlink_leaf()
++					elif stat.S_ISDIR(failed_app.identity.mode):
++						failed_app.remove_tree()
++					else:
++						failed_app.revalidate()
++						os.unlink(failed_app.path)
++			return False
+ 
++		self.bench.apps.validate_mutation_token(token=token)
+ 		return True
+ 
+ 	def set_cache(self, compress_artifacts=False) -> bool:
+ 		if not self.cache_key:
+ 			return False
+ 
+-		app_path = self.get_app_path()
+-		if not app_path.is_dir():
++		app_guard = _app_path_guard(
++			self.bench,
++			self.app_name,
++			must_exist=False,
++			allow_leaf_symlink=True,
++		)
++		if (
++			not app_guard.exists
++			or app_guard.leaf_is_symlink
++			or not stat.S_ISDIR(app_guard.identity.mode)
++		):
+ 			return False
++		app_path = app_guard.path
+ 
+ 		cwd = os.getcwd()
+ 		cache_path = self.get_app_cache_temp_path(compress_artifacts)
+@@ -416,6 +880,7 @@ class App(AppMeta):
+ 		click.secho(message)
+ 
+ 		self.prune_app_directory()
++		app_guard.revalidate()
+ 
+ 		success = False
+ 		os.chdir(app_path.parent)
+@@ -434,16 +899,32 @@ class App(AppMeta):
+ 
+ 			success = True
+ 		except Exception as exc:
+-			log(f"Bench app-cache: caching failed for {self.app_name} {exc}", level=3)
++			log(
++				f"Bench app-cache: caching failed for {self.app_name} "
++				f"{format_safe_exception(exc)}",
++				level=3,
++			)
+ 			success = False
+ 		finally:
+ 			os.chdir(cwd)
+ 		return success
+ 
+ 	def prune_app_directory(self):
+-		app_path = self.get_app_path()
++		app_guard = _app_path_guard(
++			self.bench,
++			self.app_name,
++			must_exist=False,
++			allow_leaf_symlink=True,
++		)
++		if (
++			not app_guard.exists
++			or app_guard.leaf_is_symlink
++			or not stat.S_ISDIR(app_guard.identity.mode)
++		):
++			return
+ 		if can_frappe_use_cached(self):
+-			remove_unused_node_modules(app_path)
++			app_guard.revalidate()
++			remove_unused_node_modules(app_guard.path)
+ 
+ 
+ def coerce_url_to_name_if_possible(git_url: str, cache_key: str) -> str:
+@@ -490,8 +971,9 @@ def can_frappe_use_cached(app: App) -> bool:
+ 		"""
+ 		return sv.Version("15.12.0") not in sv.SimpleSpec(min_frappe)
+ 	except ValueError:
++		version_label = redact_argv([str(min_frappe)])[0]
+ 		click.secho(
+-			f"Bench app-cache: invalid value found for frappe version '{min_frappe}'",
++			f"Bench app-cache: invalid value found for frappe version '{version_label}'",
+ 			fg="yellow",
+ 		)
+ 		# Invalid expression
+@@ -499,26 +981,36 @@ def can_frappe_use_cached(app: App) -> bool:
+ 
+ 
+ def validate_dependency(app: App, dep: str, req_version: str, throw=False) -> None:
+-	dep_path = Path(app.bench.name) / "apps" / dep
+-	if not dep_path.is_dir():
+-		click.secho(f"Required frappe-dependency '{dep}' not found.", fg="yellow")
++	dep_label = _safe_app_label(dep)
++	version_label = redact_argv([str(req_version)])[0]
++	dep_guard = SafePath.child_component(
++		_bench_apps_root(app.bench), dep, must_exist=False
++	)
++	if dep_guard.identity is None or not stat.S_ISDIR(dep_guard.identity.mode):
++		click.secho(
++			f"Required frappe-dependency '{dep_label}' not found.", fg="yellow"
++		)
+ 		if throw:
+ 			sys.exit(1)
+ 		return
++	dep_path = dep_guard.path
+ 
+ 	dep_version = get_dep_version(dep, dep_path)
+ 	if not dep_version:
+ 		return
+ 
+ 	if sv.Version(dep_version) not in sv.SimpleSpec(req_version):
++		installed_label = redact_argv([str(dep_version)])[0]
+ 		click.secho(
+-			f"Installed frappe-dependency '{dep}' version '{dep_version}' "
+-			f"does not satisfy required version '{req_version}'. "
+-			f"App '{app.name}' might not work as expected.",
++			f"Installed frappe-dependency '{dep_label}' version '{installed_label}' "
++			f"does not satisfy required version '{version_label}'. "
++			f"App '{_safe_app_label(app)}' might not work as expected.",
+ 			fg="yellow",
+ 		)
+ 		if throw:
+-			click.secho(f"Please install '{dep}{req_version}' first and retry", fg="red")
++			click.secho(
++				f"Please install '{dep_label}{version_label}' first and retry", fg="red"
++			)
+ 			sys.exit(1)
+ 
+ 
+@@ -583,30 +1075,41 @@ def remove_unused_node_modules(app_path: Path) -> None:
+ 	utilized during runtime.
+ 	"""
+ 
+-	for p in app_path.iterdir():
+-		if not p.is_dir():
++	app_root = _require_directory(SafePath.root_argument(app_path))
++	for entry in app_root.path.iterdir():
++		project = SafePath.child_component(app_root, entry.name)
++		if project.identity is None or not stat.S_ISDIR(project.identity.mode):
+ 			continue
+ 
+-		package_json = p / "package.json"
+-		if not package_json.is_file():
++		package_json = SafePath.child_component(
++			project, "package.json", must_exist=False
++		)
++		if package_json.identity is None or not stat.S_ISREG(
++			package_json.identity.mode
++		):
+ 			continue
+ 
+-		node_modules = p / "node_modules"
+-		if not node_modules.is_dir():
++		node_modules = SafePath.child_component(
++			project, "node_modules", must_exist=False
++		)
++		if node_modules.identity is None or not stat.S_ISDIR(
++			node_modules.identity.mode
++		):
+ 			continue
+ 
+ 		can_delete = False
+-		with package_json.open("r", encoding="utf-8") as f:
+-			package_json = json.loads(f.read())
+-			build_script = package_json.get("scripts", {}).get("build", "")
++		package_json.revalidate()
++		with package_json.path.open("r", encoding="utf-8") as f:
++			package_metadata = json.loads(f.read())
++			build_script = package_metadata.get("scripts", {}).get("build", "")
+ 			can_delete = "vite build" in build_script
+ 
+ 		if can_delete:
+ 			click.secho(
+-				f"Bench app-cache: removing {node_modules.as_posix()}",
++				f"Bench app-cache: removing {node_modules.path.as_posix()}",
+ 				fg="yellow",
+ 			)
+-			shutil.rmtree(node_modules)
++			node_modules.remove_tree()
+ 
+ 
+ def make_resolution_plan(app: App, bench: "Bench"):
+@@ -614,18 +1117,50 @@ def make_resolution_plan(app: App, bench: "Bench"):
+ 	decide what apps and versions to install and in what order
+ 	"""
+ 	resolution = OrderedDict()
+-	resolution[app.app_name] = app
+-
+-	for app_name in app._get_dependencies():
+-		dep_app = App(app_name, bench=bench)
+-		is_valid_frappe_branch(dep_app.url, dep_app.branch)
+-		dep_app.required_by = app.name
+-		if dep_app.app_name in resolution:
+-			click.secho(f"{dep_app.app_name} is already resolved skipping", fg="yellow")
+-			continue
+-		resolution[dep_app.app_name] = dep_app
+-		resolution.update(make_resolution_plan(dep_app, bench))
+-		app.local_resolution = [repo_name for repo_name, _ in reversed(resolution.items())]
++	resolved = set()
++	visiting = []
++	identities = {}
++
++	def register_identity(current_app):
++		app_name = current_app.app_name
++		identity = _dependency_identity(current_app)
++		if app_name in identities and identities[app_name] != identity:
++			raise DependencyResolutionError() from None
++		identities[app_name] = identity
++
++	def visit(current_app):
++		app_name = current_app.app_name
++		register_identity(current_app)
++		if app_name in visiting:
++			cycle_start = visiting.index(app_name)
++			raise DependencyCycleError((*visiting[cycle_start:], app_name))
++		if app_name in resolved:
++			return
++
++		visiting.append(app_name)
++		direct_dependencies = []
++		for dependency in current_app._get_dependencies():
++			dep_app = App(dependency, bench=bench)
++			register_identity(dep_app)
++			if dep_app.required_by is None:
++				dep_app.required_by = _safe_app_label(current_app)
++			if dep_app.app_name not in direct_dependencies:
++				direct_dependencies.append(dep_app.app_name)
++			if dep_app.app_name in resolved:
++				click.secho(
++					f"{dep_app.app_name} is already resolved skipping",
++					fg="yellow",
++				)
++				continue
++			is_valid_frappe_branch(dep_app.url, dep_app.branch)
++			visit(dep_app)
++
++		visiting.pop()
++		current_app.local_resolution = direct_dependencies
++		resolved.add(app_name)
++		resolution[app_name] = current_app
++
++	visit(app)
+ 	return resolution
+ 
+ 
+@@ -686,37 +1221,42 @@ def get_app(
+ 	from bench.utils.app import check_existing_dir
+ 
+ 	use_cached_app = False
+-
+-	bench = Bench(bench_path)
++	bench_exists = is_bench_directory(bench_path)
++	metadata_bench = Bench(os.path.abspath(bench_path)) if bench_exists else None
+ 	app = App(
+-		git_url, branch=branch, bench=bench, soft_link=soft_link, cache_key=cache_key
++		git_url,
++		branch=branch,
++		bench=metadata_bench,
++		soft_link=soft_link,
++		cache_key=cache_key,
+ 	)
+-
+-	if urlparse(git_url).scheme == "file" and cache_key:
+-		if use_cached_app := app.get_cached():
+-			git_url = coerce_url_to_name_if_possible(git_url, cache_key)
+-			app = App(git_url, branch=branch, bench=bench, soft_link=soft_link, cache_key=cache_key)
+-
+-	git_url = app.url
+ 	repo_name = app.repo
+ 	branch = app.tag
+ 	bench_setup = False
+ 	restart_bench = not init_bench
+ 	frappe_path, frappe_branch = None, None
++	resolution = None
+ 
+ 	if resolve_deps:
+-		resolution = make_resolution_plan(app, bench)
++		resolution = make_resolution_plan(app, metadata_bench)
+ 		click.secho("Following apps will be installed", fg="bright_blue")
+-		for idx, app in enumerate(reversed(resolution.values()), start=1):
++		for idx, resolved_app in enumerate(resolution.values(), start=1):
++			resolved_label = _safe_app_label(resolved_app)
++			required_by = (
++				_safe_app_label(resolved_app.required_by)
++				if resolved_app.required_by
++				else None
++			)
+ 			print(
+-				f"{idx}. {app.name} {f'(required by {app.required_by})' if app.required_by else ''}"
++				f"{idx}. {resolved_label} "
++				f"{f'(required by {required_by})' if required_by else ''}"
+ 			)
+ 
+ 		if "frappe" in resolution:
+ 			# Todo: Make frappe a terminal dependency for all frappe apps.
+ 			frappe_path, frappe_branch = resolution["frappe"].url, resolution["frappe"].tag
+ 
+-	if not is_bench_directory(bench_path):
++	if not bench_exists:
+ 		if not init_bench:
+ 			click.secho(
+ 				f"{os.path.realpath(bench_path)} is not a valid bench directory. "
+@@ -728,13 +1268,23 @@ def get_app(
+ 		from bench.utils.system import init
+ 
+ 		bench_path = get_available_folder_name(f"{app.repo}-bench", bench_path)
++		final_bench_path = os.path.abspath(bench_path)
+ 		init(
+-			path=bench_path,
++			path=final_bench_path,
+ 			frappe_path=frappe_path,
+ 			frappe_branch=frappe_branch or branch,
+ 		)
+-		os.chdir(bench_path)
++		os.chdir(final_bench_path)
+ 		bench_setup = True
++	else:
++		final_bench_path = os.path.abspath(bench_path)
++
++	bench_path = final_bench_path
++	bench = Bench(final_bench_path)
++	app.bench = bench
++	if resolution is not None:
++		for resolved_app in resolution.values():
++			resolved_app.bench = bench
+ 
+ 	if bench_setup and bench_cli.from_command_line and bench_cli.dynamic_feed:
+ 		_bench.LOG_BUFFER.append(
+@@ -746,52 +1296,74 @@ def get_app(
+ 			}
+ 		)
+ 
+-	if resolve_deps:
+-		install_resolved_deps(
+-			bench,
+-			resolution,
+-			bench_path=bench_path,
+-			skip_assets=skip_assets,
+-			verbose=verbose,
+-			overwrite=overwrite,
+-		)
+-		return
+-
+-	if use_cached_app:
+-		app.install(
+-			verbose=verbose,
+-			skip_assets=skip_assets,
+-			restart_bench=restart_bench,
+-			using_cached=True,
+-		)
+-		return
+-
+-	dir_already_exists, cloned_path = check_existing_dir(bench_path, repo_name)
+-	to_clone = not dir_already_exists
++	with bench.apps.mutation() as token:
++		if urlparse(git_url).scheme == "file" and cache_key:
++			if use_cached_app := app.get_cached(token=token):
++				git_url = coerce_url_to_name_if_possible(git_url, cache_key)
++				app = App(
++					git_url,
++					branch=branch,
++					bench=bench,
++					soft_link=soft_link,
++					cache_key=cache_key,
++				)
++				repo_name = app.repo
++
++		if resolve_deps:
++			install_resolved_deps(
++				bench,
++				resolution,
++				bench_path=bench_path,
++				skip_assets=skip_assets,
++				verbose=verbose,
++				overwrite=overwrite,
++				token=token,
++			)
++			return
+ 
+-	# application directory already exists
+-	# prompt user to overwrite it
+-	if dir_already_exists and (
+-		overwrite
+-		or click.confirm(
+-			f"A directory for the application '{repo_name}' already exists. "
+-			"Do you want to continue and overwrite it?"
+-		)
+-	):
+-		app.remove()
+-		to_clone = True
++		if use_cached_app:
++			app.install(
++				verbose=verbose,
++				skip_assets=skip_assets,
++				restart_bench=restart_bench,
++				using_cached=True,
++				token=token,
++			)
++			return
+ 
+-	if to_clone:
+-		app.get()
++		dir_already_exists, _cloned_path = check_existing_dir(bench_path, repo_name)
++		to_clone = not dir_already_exists
+ 
+-	if (
+-		to_clone
+-		or overwrite
+-		or click.confirm("Do you want to reinstall the existing application?")
+-	):
+-		app.install(verbose=verbose, skip_assets=skip_assets, restart_bench=restart_bench)
++		# application directory already exists
++		# prompt user to overwrite it
++		if dir_already_exists and (
++			overwrite
++			or click.confirm(
++				f"A directory for the application '{repo_name}' already exists. "
++				"Do you want to continue and overwrite it?"
++			)
++		):
++			app.remove(token=token)
++			to_clone = True
++
++		if to_clone:
++			app.get(token=token)
++
++		if (
++			to_clone
++			or overwrite
++			or click.confirm("Do you want to reinstall the existing application?")
++		):
++			app.install(
++				verbose=verbose,
++				skip_assets=skip_assets,
++				restart_bench=restart_bench,
++				token=token,
++			)
+ 
+-	app.set_cache(compress_artifacts)
++		bench.apps.validate_mutation_token(token=token)
++		app.set_cache(compress_artifacts)
++		bench.apps.validate_mutation_token(token=token)
+ 
+ 
+ def install_resolved_deps(
+@@ -801,14 +1373,18 @@ def install_resolved_deps(
+ 	skip_assets=False,
+ 	verbose=False,
+ 	overwrite=False,
++	*,
++	token,
+ ):
+ 	from bench.utils.app import check_existing_dir
+ 
++	bench.apps.validate_mutation_token(token=token)
++
+ 	if "frappe" in resolution:
+ 		# Terminal dependency
+ 		del resolution["frappe"]
+ 
+-	for repo_name, app in reversed(resolution.items()):
++	for repo_name, app in resolution.items():
+ 		existing_dir, path_to_app = check_existing_dir(bench_path, repo_name)
+ 		if existing_dir:
+ 			is_compatible = False
+@@ -816,33 +1392,38 @@ def install_resolved_deps(
+ 			try:
+ 				installed_branch = bench.apps.states[repo_name]["resolution"]["branch"].strip()
+ 			except Exception:
+-				installed_branch = (
+-					subprocess.check_output(
+-						"git rev-parse --abbrev-ref HEAD", shell=True, cwd=path_to_app
+-					)
+-					.decode("utf-8")
+-					.rstrip()
+-				)
++				installed_branch = run_checked(
++					["git", "rev-parse", "--abbrev-ref", "HEAD"],
++					capture_output=True,
++					cwd=path_to_app,
++				).stdout.rstrip()
+ 			try:
+ 				if app.tag is None:
+-					current_remote = (
+-						subprocess.check_output(
+-							f"git config branch.{installed_branch}.remote", shell=True, cwd=path_to_app
+-						)
+-						.decode("utf-8")
+-						.rstrip()
+-					)
++					current_remote = run_checked(
++						[
++							"git",
++							"config",
++							"--get",
++							f"branch.{installed_branch}.remote",
++						],
++						capture_output=True,
++						cwd=path_to_app,
++					).stdout.rstrip()
+ 
+ 					default_branch = (
+-						subprocess.check_output(
+-							f"git symbolic-ref refs/remotes/{current_remote}/HEAD",
+-							shell=True,
++						run_checked(
++							[
++								"git",
++								"symbolic-ref",
++								"--",
++								f"refs/remotes/{current_remote}/HEAD",
++							],
++							capture_output=True,
+ 							cwd=path_to_app,
+ 						)
+-						.decode("utf-8")
+-						.rsplit("/")[-1]
++						.stdout.rsplit("/", 1)[-1]
+ 						.strip()
+-					)
++				)
+ 					is_compatible = default_branch == installed_branch
+ 				else:
+ 					is_compatible = installed_branch == app.tag
+@@ -854,15 +1435,21 @@ def install_resolved_deps(
+ 				f"{prefix}ompatible version of {repo_name} is already installed",
+ 				fg="green" if is_compatible else "red",
+ 			)
+-			app.update_app_state()
++			app.update_app_state(token=token)
+ 			if overwrite or click.confirm(
+ 				f"Do you wish to clone and install the already installed {prefix}ompatible app"
+ 			):
+-				click.secho(f"Removing installed app {app.name}", fg="yellow")
+-				shutil.rmtree(path_to_app)
++				click.secho(
++					f"Removing installed app {_safe_app_label(app)}", fg="yellow"
++				)
++				app.remove(no_backup=True, token=token)
+ 			else:
+ 				continue
+-		app.install_resolved_apps(skip_assets=skip_assets, verbose=verbose)
++		app.install_resolved_apps(
++			skip_assets=skip_assets,
++			verbose=verbose,
++			token=token,
++		)
+ 
+ 
+ def new_app(app, no_git=None, bench_path="."):
+@@ -889,7 +1476,7 @@ def new_app(app, no_git=None, bench_path="."):
+ 			return
+ 		args.append(no_git)
+ 
+-	logger.log(f"creating new app {app}")
++	logger.info("creating new app %s", _safe_app_label(app))
+ 	run_frappe_cmd(*args, bench_path=bench_path)
+ 	install_app(app, bench_path=bench_path)
+ 
+@@ -904,26 +1491,65 @@ def install_app(
+ 	skip_assets=False,
+ 	resolution=UNSET_ARG,
+ 	using_cached=False,
++	*,
++	bench=None,
++	token=None,
+ ):
+ 	import bench.cli as bench_cli
+ 	from bench.bench import Bench
++	from bench.config.common_site_config import get_config
+ 	from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
+ 
++	if token is not None and bench is None:
++		raise TypeError("bench is required when borrowing a mutation token")
++	if bench is None:
++		bench = Bench(bench_path)
++	bench_root = _bound_bench_root(bench, bench_path)
++	bench_path = str(bench_root.path)
++
++	if token is None:
++		with bench.apps.mutation() as owned_token:
++			return install_app(
++				app,
++				tag=tag,
++				bench_path=bench_path,
++				verbose=verbose,
++				no_cache=no_cache,
++				restart_bench=restart_bench,
++				skip_assets=skip_assets,
++				resolution=resolution,
++				using_cached=using_cached,
++				bench=bench,
++				token=owned_token,
++			)
++	bench.apps.validate_mutation_token(token=token)
++
+ 	install_text = f"Installing {app}"
+ 	click.secho(install_text, fg="yellow")
+-	logger.log(install_text)
++	logger.info(install_text)
+ 
+ 	if resolution == UNSET_ARG:
+ 		resolution = []
+ 
+-	bench = Bench(bench_path)
+-	conf = bench.conf
++	conf = get_config(bench_path)
+ 
+ 	verbose = bench_cli.verbose or verbose
+ 	quiet_flag = "" if verbose else "--quiet"
+ 	cache_flag = "--no-cache-dir" if no_cache else ""
+ 
+-	app_path = os.path.realpath(os.path.join(bench_path, "apps", app))
++	app_guard = _app_path_guard(
++		bench,
++		app,
++		must_exist=False,
++		allow_leaf_symlink=True,
++	)
++	app_guard.revalidate()
++	app_path = str(
++		app_guard.path.resolve(strict=True)
++		if app_guard.leaf_is_symlink
++		else app_guard.path
++	)
++	python = get_env_cmd("python", bench_path=bench_path)
+ 
+ 	env = None
+ 
+@@ -942,20 +1568,28 @@ def install_app(
+ 		try:
+ 			# Avoid upgrade flag  on a fresh install; see #1683
+ 			bench.run(
+-				f"uv pip install {quiet_flag} -e {app_path} {cache_flag} --python {bench.python}",
++				f"uv pip install {quiet_flag} -e {app_path} {cache_flag} --python {python}",
++				cwd=bench_path,
+ 				env=env,
+ 			)
+ 		except Exception as e:
+-			print(f"Error occured during app install: {e}", file=sys.stderr)
++			print(
++				f"Error occurred during app install: {format_safe_exception(e)}",
++				file=sys.stderr,
++			)
+ 			sys.exit(167)
+ 	else:
+ 		try:
+ 			bench.run(
+-				f"{bench.python} -m pip install {quiet_flag} --upgrade -e {app_path} {cache_flag}",
++				f"{python} -m pip install {quiet_flag} --upgrade -e {app_path} {cache_flag}",
++				cwd=bench_path,
+ 				env=env,
+ 			)
+ 		except Exception as e:
+-			print(f"Error occured during app install: {e}", file=sys.stderr)
++			print(
++				f"Error occurred during app install: {format_safe_exception(e)}",
++				file=sys.stderr,
++			)
+ 			sys.exit(167)
+ 
+ 	if conf.get("developer_mode"):
+@@ -966,7 +1600,14 @@ def install_app(
+ 	if not using_cached and os.path.exists(os.path.join(app_path, "package.json")):
+ 		bench.run(get_node_install_command(app_path, verbose), cwd=app_path)
+ 
+-	bench.apps.sync(app_name=app, required=resolution, branch=tag, app_dir=app_path)
++	bench.apps.validate_mutation_token(token=token)
++	bench.apps.sync(
++		app_name=app,
++		required=resolution,
++		branch=tag,
++		app_dir=app_path,
++		token=token,
++	)
+ 
+ 	if not skip_assets:
+ 		build_assets(bench_path=bench_path, app=app, using_cached=using_cached)
+@@ -974,7 +1615,12 @@ def install_app(
+ 	if restart_bench:
+ 		# Avoiding exceptions here as production might not be set-up
+ 		# OR we might just be generating docker images.
+-		bench.reload(_raise=False)
++		reload_bench = (
++			bench if os.fspath(bench.name) == bench_path else Bench(bench_path)
++		)
++		reload_bench.reload(_raise=False)
++
++	bench.apps.validate_mutation_token(token=token)
+ 
+ 
+ def pull_apps(apps=None, bench_path=".", reset=False):
+@@ -1037,7 +1683,7 @@ Here are your choices:
+ 					bench.run(f"git fetch {remote} --unshallow", cwd=app_dir)
+ 
+ 			branch = get_current_branch(app, bench_path=bench_path)
+-			logger.log(f"pulling {app}")
++			logger.info("pulling %s", _safe_app_label(app))
+ 			if reset:
+ 				reset_cmd = f"git reset --hard {remote}/{branch}"
+ 				if bench.conf.get("shallow_clone"):
+diff --git a/bench/bench.py b/bench/bench.py
+index 851d46fa0cd03314c124a600fd7a38bb53144fb6..8471a68c4a296f6889e55119190d79987ca58e26 100644
+--- a/bench/bench.py
++++ b/bench/bench.py
+@@ -1,9 +1,8 @@
+ # imports - standard imports
+-import subprocess
+ from functools import lru_cache
+ import os
++import re
+ import shutil
+-import json
+ import sys
+ import logging
+ from typing import List, MutableSequence, TYPE_CHECKING, Union
+@@ -35,6 +34,14 @@ from bench.utils.bench import (
+ )
+ from bench.utils.render import job, step
+ from bench.utils.app import get_app_name, get_current_version
++from bench.utils.paths import SafePath
++from bench.utils.process import ProcessExecutionError, run_checked
++from bench.utils.state import (
++	AppsStateInvariantError,
++	AppsStateMutationToken,
++	AppsStateRepository,
++	AppsStateTokenError,
++)
+ from bench.utils.system import get_mariadb_pkgconfig_path, check_pkg_config
+ from bench.app import is_git_repo
+ 
+@@ -44,6 +51,35 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger(bench.PROJECT_NAME)
+ 
++_GIT_OBJECT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
++
++
++def _parse_git_commit_id(output: str) -> str:
++	lines = output.splitlines() if isinstance(output, str) else []
++	if len(lines) != 1 or _GIT_OBJECT_ID.fullmatch(lines[0]) is None:
++		raise AppsStateInvariantError(
++			"Git commit resolution must return exactly one 40- or 64-hex object id"
++		)
++	return lines[0]
++
++
++def _validated_git_branch(branch: str, *, cwd: str) -> str:
++	if not isinstance(branch, str) or not branch:
++		raise AppsStateInvariantError("Git branch name is invalid")
++	if branch == "HEAD":
++		return branch
++	try:
++		result = run_checked(
++			["git", "check-ref-format", "--branch", branch],
++			capture_output=True,
++			cwd=cwd,
++		)
++	except ProcessExecutionError:
++		raise AppsStateInvariantError("Git branch name is invalid") from None
++	if result.stdout.splitlines() != [branch]:
++		raise AppsStateInvariantError("Git branch name is invalid")
++	return branch
++
+ 
+ class Base:
+ 	def run(self, cmd, cwd=None, _raise=True, env=None):
+@@ -62,6 +98,11 @@ class Bench(Base, Validator):
+ 	def __init__(self, path):
+ 		self.name = path
+ 		self.cwd = os.path.abspath(path)
++		self._root_argument = (
++			os.fspath(path)
++			if os.path.isabs(path)
++			else os.path.join(os.getcwd(), os.fspath(path))
++		)
+ 		self.exists = is_bench_directory(self.name)
+ 
+ 		self.setup = BenchSetup(self)
+@@ -95,12 +136,35 @@ class Bench(Base, Validator):
+ 
+ 	@property
+ 	def sites(self) -> List:
++		return self._discover_sites(self._safe_root())
++
++	def _safe_root(self) -> SafePath:
++		return SafePath.root_argument(self._root_argument)
++
++	def _discover_sites(self, root: SafePath) -> List:
++		root.revalidate()
++		sites = SafePath.child_component(root, "sites")
++		sites.revalidate()
+ 		return [
+ 			path
+-			for path in os.listdir(os.path.join(self.name, "sites"))
+-			if os.path.exists(os.path.join("sites", path, "site_config.json"))
++			for path in os.listdir(sites.path)
++			if os.path.exists(sites.path / path / "site_config.json")
+ 		]
+ 
++	def _validated_empty_drop_root(self) -> SafePath:
++		root = self._safe_root()
++		self._assert_drop_signature(root)
++		if self._discover_sites(root):
++			raise ValidationError("Cannot remove non-empty bench directory")
++		root.revalidate()
++		return root
++
++	@staticmethod
++	def _assert_drop_signature(root: SafePath) -> None:
++		root.revalidate()
++		if not is_bench_directory(root.path):
++			raise ValidationError("Bench directory changed before removal")
++
+ 	@property
+ 	def conf(self):
+ 		from bench.config.common_site_config import get_config
+@@ -113,30 +177,43 @@ class Bench(Base, Validator):
+ 		self.setup.backups()
+ 
+ 	def drop(self):
+-		self.teardown.backups()
+-		self.teardown.dirs()
++		root = self._validated_empty_drop_root()
++		self.teardown.backups(root)
++		self.teardown.dirs(root)
+ 
+ 	def install(self, app, branch=None):
+ 		from bench.app import App
+ 
+-		app = App(app, branch=branch)
+-		self.apps.append(app)
+-		self.apps.sync()
++		app = App(app, branch=branch, bench=self)
++		with self.apps.mutation() as token:
++			self.apps.add(app, token=token)
++			self.apps.sync(token=token)
+ 
+ 	def uninstall(self, app, no_backup=False, force=False):
+ 		if app == "frappe":
+ 			raise ValidationError("You cannot uninstall the app `frappe`")
+ 		from bench.app import App
+ 
+-		if not force:
+-			self.validate_app_uninstall(app)
+-		try:
+-			self.apps.remove(App(app, bench=self, to_clone=False), no_backup=no_backup)
+-		except InvalidRemoteException:
++		with self.apps.mutation() as token:
++			self.apps.validate_mutation_token(token=token)
++			self.apps.initialize_apps(require_frappe=True)
++			self.apps.validate_mutation_token(token=token)
+ 			if not force:
+-				raise
++				try:
++					self.validate_app_uninstall(app)
++				finally:
++					self.apps.validate_mutation_token(token=token)
++			try:
++				self.apps.remove(
++					App(app, bench=self, to_clone=False),
++					no_backup=no_backup,
++					token=token,
++				)
++			except InvalidRemoteException:
++				if not force:
++					raise
+ 
+-		self.apps.sync()
++			self.apps.sync(token=token)
+ 		# self.build() - removed because it seems unnecessary
+ 		self.reload(_raise=False)
+ 
+@@ -177,17 +254,24 @@ class Bench(Base, Validator):
+ class BenchApps(MutableSequence):
+ 	def __init__(self, bench: Bench):
+ 		self.bench = bench
+-		self.states_path = os.path.join(self.bench.name, "sites", "apps.json")
+-		self.apps_path = os.path.join(self.bench.name, "apps")
++		root_argument = getattr(self.bench, "_root_argument", self.bench.name)
++		self.repository = AppsStateRepository(root_argument)
++		self.states_path = os.fspath(self.repository.states_path)
++		self.apps_path = os.fspath(self.repository.apps_path)
+ 		self.initialize_apps()
+ 		self.set_states()
+ 
+-	def set_states(self):
+-		try:
+-			with open(self.states_path) as f:
+-				self.states = json.loads(f.read() or "{}")
+-		except FileNotFoundError:
+-			self.states = {}
++	def set_states(self, *, token: AppsStateMutationToken | None = None):
++		states = self.repository.read_states(token=token)
++		self._states_missing = states is None
++		self.states = {} if states is None else states
++
++	def mutation(self):
++		"""Return the outer app-state mutation context for adapter ownership."""
++		return self.repository.mutation()
++
++	def validate_mutation_token(self, *, token: AppsStateMutationToken) -> None:
++		self.repository.validate_token(token=token)
+ 
+ 	def update_apps_states(
+ 		self,
+@@ -195,18 +279,44 @@ class BenchApps(MutableSequence):
+ 		app_name: Union[str, None] = None,
+ 		branch: Union[str, None] = None,
+ 		required: List = UNSET_ARG,
++		*,
++		token: AppsStateMutationToken | None = None,
++	):
++		if token is None:
++			with self.mutation() as owned_token:
++				return self.update_apps_states(
++					app_dir=app_dir,
++					app_name=app_name,
++					branch=branch,
++					required=required,
++					token=owned_token,
++				)
++		return self._sync_under_token(
++			app_dir=app_dir,
++			app_name=app_name,
++			branch=branch,
++			required=required,
++			token=token,
++		)
++
++	def _update_states_data(
++		self,
++		*,
++		app_dir: str = None,
++		app_name: Union[str, None] = None,
++		branch: Union[str, None] = None,
++		required: List = UNSET_ARG,
+ 	):
+ 		if required == UNSET_ARG:
+ 			required = []
+-		if self.apps and not os.path.exists(self.states_path):
++		if app_name and app_name not in self.apps:
++			if app_name == "frappe":
++				self.apps.insert(0, app_name)
++			else:
++				self.apps.append(app_name)
++		if self.apps and self._states_missing:
+ 			# idx according to apps listed in apps.txt (backwards compatibility)
+ 			# Keeping frappe as the first app.
+-			if "frappe" in self.apps:
+-				self.apps.remove("frappe")
+-				self.apps.insert(0, "frappe")
+-				with open(self.bench.apps_txt, "w") as f:
+-					f.write("\n".join(self.apps))
+-
+ 			print("Found existing apps updating states...")
+ 			for idx, app in enumerate(self.apps, start=1):
+ 				self.states[app] = {
+@@ -234,19 +344,24 @@ class BenchApps(MutableSequence):
+ 			is_repo = is_git_repo(app_dir)
+ 			if is_repo:
+ 				if not branch:
+-					branch = (
+-						subprocess.check_output(
+-							"git rev-parse --abbrev-ref HEAD", shell=True, cwd=app_dir
+-						)
+-						.decode("utf-8")
+-						.rstrip()
+-					)
+-
+-				commit_hash = (
+-					subprocess.check_output(f"git rev-parse {branch}", shell=True, cwd=app_dir)
+-					.decode("utf-8")
+-					.rstrip()
++					branch = run_checked(
++						["git", "rev-parse", "--abbrev-ref", "HEAD"],
++						capture_output=True,
++						cwd=app_dir,
++					).stdout.rstrip()
++
++				branch = _validated_git_branch(branch, cwd=app_dir)
++				commit_result = run_checked(
++					[
++						"git",
++						"rev-parse",
++						"--verify",
++						f"{branch}^{{commit}}",
++					],
++					capture_output=True,
++					cwd=app_dir,
+ 				)
++				commit_hash = _parse_git_commit_id(commit_result.stdout)
+ 
+ 			self.states[app_name] = {
+ 				"is_repo": is_repo,
+@@ -258,8 +373,31 @@ class BenchApps(MutableSequence):
+ 				"version": version,
+ 			}
+ 
+-		with open(self.states_path, "w") as f:
+-			f.write(json.dumps(self.states, indent=4))
++		for idx, app in enumerate(self.apps, start=1):
++			if app not in self.states:
++				self.states[app] = {
++					"resolution": {"commit_hash": None, "branch": None},
++					"required": required,
++					"idx": idx,
++					"version": get_current_version(app, self.bench.name),
++				}
++
++		ordered_names = []
++		if "frappe" in self.states:
++			ordered_names.append("frappe")
++		ordered_names.extend(
++			app
++			for app in self.apps
++			if app != "frappe" and app in self.states
++		)
++		ordered_names.extend(app for app in self.states if app not in ordered_names)
++		ordered_states = {}
++		for idx, app in enumerate(ordered_names, start=1):
++			state = self.states[app]
++			if isinstance(state, dict):
++				state["idx"] = idx
++			ordered_states[app] = state
++		self.states = ordered_states
+ 
+ 	def sync(
+ 		self,
+@@ -267,30 +405,74 @@ class BenchApps(MutableSequence):
+ 		app_dir: Union[str, None] = None,
+ 		branch: Union[str, None] = None,
+ 		required: List = UNSET_ARG,
++		*,
++		token: AppsStateMutationToken | None = None,
+ 	):
+-		if required == UNSET_ARG:
+-			required = []
+-		self.initialize_apps()
+-
+-		with open(self.bench.apps_txt, "w") as f:
+-			f.write("\n".join(self.apps))
++		if token is None:
++			with self.mutation() as owned_token:
++				return self.sync(
++					app_name=app_name,
++					app_dir=app_dir,
++					branch=branch,
++					required=required,
++					token=owned_token,
++				)
++		return self._sync_under_token(
++			app_name=app_name,
++			app_dir=app_dir,
++			branch=branch,
++			required=required,
++			token=token,
++		)
+ 
+-		self.update_apps_states(
+-			app_name=app_name, app_dir=app_dir, branch=branch, required=required
++	def _sync_under_token(
++		self,
++		*,
++		app_name: Union[str, None] = None,
++		app_dir: Union[str, None] = None,
++		branch: Union[str, None] = None,
++		required: List = UNSET_ARG,
++		token: AppsStateMutationToken,
++	):
++		self.validate_mutation_token(token=token)
++		self.initialize_apps(require_frappe=True)
++		self.validate_mutation_token(token=token)
++		self.set_states(token=token)
++		self.validate_mutation_token(token=token)
++		self._update_states_data(
++			app_name=app_name,
++			app_dir=app_dir,
++			branch=branch,
++			required=required,
+ 		)
++		self.validate_mutation_token(token=token)
++		self.repository.publish(self.apps, self.states, token=token)
++		self._states_missing = False
+ 
+-	def initialize_apps(self):
++	def initialize_apps(self, *, require_frappe: bool = False):
+ 		try:
+-			self.apps = [
++			apps = [
+ 				x
+-				for x in os.listdir(os.path.join(self.bench.name, "apps"))
+-				# Directories with "." in name are usually git worktrees, not apps
+-				if "." not in x and is_frappe_app(os.path.join(self.bench.name, "apps", x))
++				for x in os.listdir(self.apps_path)
++				# Skip worktrees, as in upstream Bench.
++				if "." not in x and is_frappe_app(os.path.join(self.apps_path, x))
+ 			]
+-			self.apps.remove("frappe")
+-			self.apps.insert(0, "frappe")
+-		except (FileNotFoundError, ValueError):
++		except FileNotFoundError:
++			self.apps = []
++			return
++		if not apps:
++			self.apps = []
++			return
++		if "frappe" not in apps:
+ 			self.apps = []
++			if require_frappe:
++				raise AppsStateInvariantError(
++					"non-empty application tree does not contain frappe"
++				)
++			return
++		apps.remove("frappe")
++		apps.insert(0, "frappe")
++		self.apps = apps
+ 
+ 	def __getitem__(self, key):
+ 		"""retrieves an item by its index, key"""
+@@ -315,19 +497,59 @@ class BenchApps(MutableSequence):
+ 		# TODO: fetch and install app to bench
+ 		self.apps.insert(key, value)
+ 
+-	def add(self, app: "App"):
+-		app.get()
+-		app.install()
+-		super().append(app.app_name)
+-		self.apps.sort()
+-
+-	def remove(self, app: "App", no_backup: bool = False):
+-		app.uninstall()
+-		app.remove(no_backup=no_backup)
+-		super().remove(app.app_name)
++	def add(self, app: "App", *, token: AppsStateMutationToken):
++		self.validate_mutation_token(token=token)
++		if getattr(app, "bench", None) is not self.bench:
++			raise AppsStateTokenError(
++				"application belongs to a different Bench instance"
++			)
++		try:
++			app.get(token=token)
++		finally:
++			self.validate_mutation_token(token=token)
++		try:
++			app.install(token=token)
++		finally:
++			self.validate_mutation_token(token=token)
++		if app.app_name not in self.apps:
++			try:
++				self.apps.append(app.app_name)
++			finally:
++				self.validate_mutation_token(token=token)
++			try:
++				self.apps.sort()
++			finally:
++				self.validate_mutation_token(token=token)
++
++	def remove(
++		self,
++		app: "App",
++		no_backup: bool = False,
++		*,
++		token: AppsStateMutationToken,
++	):
++		self.validate_mutation_token(token=token)
++		if getattr(app, "bench", None) is not self.bench:
++			raise AppsStateTokenError(
++				"application belongs to a different Bench instance"
++			)
++		try:
++			app.uninstall(token=token)
++		finally:
++			self.validate_mutation_token(token=token)
++		try:
++			app.remove(no_backup=no_backup, token=token)
++		finally:
++			self.validate_mutation_token(token=token)
++		try:
++			self.apps.remove(app.app_name)
++		finally:
++			self.validate_mutation_token(token=token)
+ 
+ 	def append(self, app: "App"):
+-		return self.add(app)
++		with self.mutation() as token:
++			self.add(app, token=token)
++			self.sync(token=token)
+ 
+ 	def __repr__(self):
+ 		return self.__str__()
+@@ -584,8 +806,15 @@ class BenchTearDown:
+ 	def __init__(self, bench):
+ 		self.bench = bench
+ 
+-	def backups(self):
+-		remove_backups_crontab(self.bench.name)
+-
+-	def dirs(self):
+-		shutil.rmtree(self.bench.name)
++	def backups(self, root: SafePath = None):
++		root = root or self.bench._safe_root()
++		root.revalidate()
++		remove_backups_crontab(os.fspath(root.path))
++
++	def dirs(self, root: SafePath = None):
++		root = root or self.bench._validated_empty_drop_root()
++		self.bench._assert_drop_signature(root)
++		if self.bench._discover_sites(root):
++			raise ValidationError("Cannot remove non-empty bench directory")
++		root.revalidate()
++		root.remove_tree()
+diff --git a/bench/cli.py b/bench/cli.py
+index d7a9b4cc4d33893b294f52eb03fa0bce682b71ed..04e7372fe8125283f9120c2738c90c29f25f4027 100755
+--- a/bench/cli.py
++++ b/bench/cli.py
+@@ -24,11 +24,12 @@ from bench.utils import (
+ 	is_dist_editable,
+ 	is_root,
+ 	log,
++	redact_argv,
+ 	setup_logging,
+ 	get_cmd_from_sysargv,
+ )
+ from bench.utils.bench import get_env_cmd
+-from importlib.util import find_spec
++from bench.utils.process import format_safe_exception
+ 
+ 
+ # these variables are used to show dynamic outputs on the terminal
+@@ -40,24 +41,35 @@ bench.LOG_BUFFER = []
+ 
+ change_uid_msg = "You should not run this command as root"
+ src = os.path.dirname(__file__)
+-SKIP_MODULE_TRACEBACK = ("click",)
+ 
+ 
+ @contextmanager
+-def execute_cmd(check_for_update=True, command: str = None, logger: Logger = None):
++def execute_cmd(check_for_update=True, command=None, logger: Logger = None):
+ 	if check_for_update:
+ 		atexit.register(check_latest_version)
++	try:
++		safe_argv = redact_argv(sys.argv if command is None else command)
++	except (TypeError, ValueError):
++		safe_argv = ["<redacted>"]
+ 
+ 	try:
+ 		yield
+ 	except BaseException as e:
+-		return_code = getattr(e, "code", 1)
++		return_code = getattr(e, "code", None)
++		if isinstance(e, SystemExit) and return_code is None:
++			return_code = 0
++		elif type(return_code) is not int:
++			return_code = getattr(e, "returncode", 1)
++		if type(return_code) is not int:
++			return_code = 1
+ 
+ 		if isinstance(e, Exception):
+-			click.secho(f"ERROR: {e}", fg="red")
++			click.secho(f"ERROR: {format_safe_exception(e)}", fg="red")
+ 
+ 		if return_code:
+-			logger.warning(f"{command} executed with exit code {return_code}")
++			logger.warning(
++				"argv=%r exited with status %d", safe_argv, return_code
++			)
+ 
+ 		raise e
+ 
+@@ -67,7 +79,7 @@ def cli():
+ 	global from_command_line, bench_config, is_envvar_warn_set, verbose
+ 
+ 	from_command_line = True
+-	command = " ".join(sys.argv)
++	command_argv = redact_argv(sys.argv)
+ 	argv = set(sys.argv)
+ 	is_envvar_warn_set = not (os.environ.get("BENCH_DEVELOPER") or os.environ.get("CI"))
+ 	is_cli_command = len(sys.argv) > 1 and not argv.intersection({"src", "--version"})
+@@ -78,7 +90,7 @@ def cli():
+ 
+ 	change_working_directory()
+ 	logger = setup_logging()
+-	logger.info(command)
++	logger.info("argv=%r", command_argv)
+ 
+ 	bench_config = get_config(".")
+ 
+@@ -128,7 +140,9 @@ def cli():
+ 		bench_command()
+ 
+ 	if cmd_from_sys in bench_command.commands:
+-		with execute_cmd(check_for_update=is_cli_command, command=command, logger=logger):
++		with execute_cmd(
++			check_for_update=is_cli_command, command=command_argv, logger=logger
++		):
+ 			bench_command()
+ 
+ 	if in_bench:
+@@ -245,23 +259,9 @@ def setup_clear_cache():
+ 
+ 
+ def setup_exception_handler():
+-	from traceback import format_exception
+-	from bench.exceptions import CommandFailedError
+-
+-	def handle_exception(exc_type, exc_info, tb):
+-		if exc_type == CommandFailedError:
+-			print("".join(generate_exc(exc_type, exc_info, tb)))
+-		else:
+-			sys.__excepthook__(exc_type, exc_info, tb)
+-
+-	def generate_exc(exc_type, exc_info, tb):
+-		TB_SKIP = [
+-			os.path.dirname(find_spec(module).origin) for module in SKIP_MODULE_TRACEBACK
+-		]
+-
+-		for tb_line in format_exception(exc_type, exc_info, tb):
+-			for skip_module in TB_SKIP:
+-				if skip_module not in tb_line:
+-					yield tb_line
++	def handle_exception(_exc_type, exc_info, _tb):
++		click.secho(
++			f"ERROR: {format_safe_exception(exc_info)}", fg="red", err=True
++		)
+ 
+ 	sys.excepthook = handle_exception
+diff --git a/bench/commands/make.py b/bench/commands/make.py
+index 9656711637eb0f22b43273602ed1d2114b5e85d9..deba4d2fbff6fffaae4428ddd2722fc0a6909962 100755
+--- a/bench/commands/make.py
++++ b/bench/commands/make.py
+@@ -1,7 +1,347 @@
++# imports - standard imports
++import errno
++import hashlib
++import math
++import os
++import stat
++import time
++import unicodedata
++from pathlib import Path
++
+ # imports - third party imports
+ import click
+ 
+ 
++class _UnsafeInitLockError(RuntimeError):
++	"""Raised when an init transaction lock cannot be trusted."""
++
++
++class _AmbiguousInitLockError(_UnsafeInitLockError):
++	"""Raised when more than one persistent lock exists for one target."""
++
++
++class _InitTargetLockTimeout(TimeoutError):
++	"""Raised when another init transaction owns the target lock too long."""
++
++
++class _UnsafeInitRollbackError(RuntimeError):
++	"""Raised when an init-owned directory is not safe to remove."""
++
++
++def _validate_windows_path_components(components):
++	for component in components:
++		if component.endswith((".", " ")):
++			raise _UnsafeInitLockError(
++				"Windows init target components must not have a trailing dot or space"
++			)
++
++
++def _is_windows_reparse_point(metadata):
++	reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
++	return bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
++
++
++def _canonical_init_target(path):
++	if isinstance(path, bytes):
++		raise TypeError("Bench path must be text or a path-like object")
++	value = os.fspath(path)
++	if not isinstance(value, str):
++		raise TypeError("Bench path must resolve to text")
++	if "\0" in value:
++		raise ValueError("Bench path must not contain NUL")
++	target = Path(os.path.abspath(value))
++	if os.name == "nt":
++		_validate_windows_path_components(target.parts[1:])
++	return target
++
++
++def _real_existing_ancestors(path):
++	"""Return real existing directories from the filesystem root to ``path``."""
++	path = Path(path)
++	parts = path.parts
++	if not path.is_absolute() or not parts:
++		raise _UnsafeInitLockError("init lock requires an absolute target parent")
++
++	current = Path(parts[0])
++	directories = []
++	for component in (None, *parts[1:]):
++		if component is not None:
++			current /= component
++		try:
++			metadata = current.lstat()
++		except FileNotFoundError:
++			break
++		if stat.S_ISLNK(metadata.st_mode) or (
++			os.name == "nt" and _is_windows_reparse_point(metadata)
++		):
++			from bench.utils.paths import SymlinkPathError
++
++			raise SymlinkPathError(f"symlink path component is not allowed: {current}")
++		if not stat.S_ISDIR(metadata.st_mode):
++			raise _UnsafeInitLockError(
++				"init target has a non-directory ancestor"
++			)
++		directories.append(current)
++
++	if not directories:
++		raise _UnsafeInitLockError("init target has no real existing ancestor")
++	return directories
++
++
++class _InitTargetLock:
++	"""Persistent parent-side advisory lock for one canonical init target."""
++
++	_POLL_INTERVAL = 0.05
++
++	def __init__(self, target, *, timeout=10.0):
++		if os.name not in {"posix", "nt"}:
++			raise NotImplementedError(f"init locking is unsupported on {os.name}")
++		if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
++			raise TypeError("init lock timeout must be a number")
++		self.timeout = float(timeout)
++		if not math.isfinite(self.timeout) or self.timeout < 0:
++			raise ValueError("init lock timeout must be finite and non-negative")
++
++		self.target_path = _canonical_init_target(target)
++		digest_key = unicodedata.normalize(
++			"NFC", os.path.realpath(self.target_path)
++		).casefold()
++		digest_input = digest_key.encode(
++			"utf-8", errors="surrogateescape"
++		)
++		self.digest = hashlib.sha256(digest_input).hexdigest()
++		self.lock_name = f".bench-init-{self.digest}.lock"
++		self.lock_path = self._select_lock_path()
++		self._directory_identity = self._directory_snapshot(self.lock_path.parent)
++		self._file_descriptor = None
++
++	@staticmethod
++	def _directory_snapshot(path):
++		metadata = path.lstat()
++		if (
++			stat.S_ISLNK(metadata.st_mode)
++			or (os.name == "nt" and _is_windows_reparse_point(metadata))
++			or not stat.S_ISDIR(metadata.st_mode)
++		):
++			raise _UnsafeInitLockError("init lock parent must be a real directory")
++		return metadata.st_dev, metadata.st_ino
++
++	@staticmethod
++	def _validate_lock_leaf(path):
++		try:
++			metadata = path.lstat()
++		except FileNotFoundError:
++			return None
++		if (
++			stat.S_ISLNK(metadata.st_mode)
++			or (os.name == "nt" and _is_windows_reparse_point(metadata))
++			or not stat.S_ISREG(metadata.st_mode)
++		):
++			raise _UnsafeInitLockError(
++				"init transaction lock must be a stable regular file"
++			)
++		return metadata
++
++	def _existing_lock_paths(self):
++		paths = []
++		for directory in _real_existing_ancestors(self.target_path.parent):
++			lock_path = directory / self.lock_name
++			if self._validate_lock_leaf(lock_path) is not None:
++				paths.append(lock_path)
++		return paths
++
++	def _select_lock_path(self):
++		directories = _real_existing_ancestors(self.target_path.parent)
++		existing = []
++		for directory in directories:
++			lock_path = directory / self.lock_name
++			if self._validate_lock_leaf(lock_path) is not None:
++				existing.append(lock_path)
++		if len(existing) > 1:
++			raise _AmbiguousInitLockError(
++				"multiple persistent init transaction locks exist for one target"
++			)
++		return existing[0] if existing else directories[-1] / self.lock_name
++
++	def _open_lock_file(self):
++		existing_ancestors = _real_existing_ancestors(self.lock_path.parent)
++		if existing_ancestors[-1] != self.lock_path.parent:
++			raise _UnsafeInitLockError("init lock parent is no longer reachable")
++		if self._directory_snapshot(self.lock_path.parent) != self._directory_identity:
++			raise _UnsafeInitLockError("init lock parent identity changed")
++		self._validate_lock_leaf(self.lock_path)
++
++		flags = os.O_RDWR | os.O_CREAT
++		flags |= getattr(os, "O_CLOEXEC", 0)
++		flags |= getattr(os, "O_NOFOLLOW", 0)
++		try:
++			file_descriptor = os.open(self.lock_path, flags, 0o600)
++		except OSError as error:
++			if error.errno == errno.ELOOP:
++				raise _UnsafeInitLockError(
++					"init transaction lock must be a stable regular file"
++				) from error
++			raise
++
++		try:
++			descriptor_metadata = os.fstat(file_descriptor)
++			path_metadata = self.lock_path.lstat()
++			if (
++				stat.S_ISLNK(path_metadata.st_mode)
++				or not stat.S_ISREG(path_metadata.st_mode)
++				or not stat.S_ISREG(descriptor_metadata.st_mode)
++				or (descriptor_metadata.st_dev, descriptor_metadata.st_ino)
++				!= (path_metadata.st_dev, path_metadata.st_ino)
++				or self._directory_snapshot(self.lock_path.parent)
++				!= self._directory_identity
++			):
++				raise _UnsafeInitLockError(
++					"init transaction lock identity changed while opening"
++				)
++			existing = self._existing_lock_paths()
++			if existing != [self.lock_path]:
++				raise _AmbiguousInitLockError(
++					"multiple persistent init transaction locks exist for one target"
++				)
++		except BaseException:
++			os.close(file_descriptor)
++			raise
++		return file_descriptor
++
++	@staticmethod
++	def _try_acquire(file_descriptor):
++		try:
++			if os.name == "posix":
++				import fcntl
++
++				fcntl.flock(file_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
++			else:
++				import msvcrt
++
++				if os.fstat(file_descriptor).st_size == 0:
++					os.write(file_descriptor, b"\0")
++				os.lseek(file_descriptor, 0, os.SEEK_SET)
++				msvcrt.locking(file_descriptor, msvcrt.LK_NBLCK, 1)
++		except OSError as error:
++			if error.errno in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
++				return False
++			raise
++		return True
++
++	def acquire(self):
++		if self._file_descriptor is not None:
++			raise RuntimeError("init transaction lock is not reentrant")
++		file_descriptor = self._open_lock_file()
++		deadline = time.monotonic() + self.timeout
++		try:
++			while not self._try_acquire(file_descriptor):
++				remaining = deadline - time.monotonic()
++				if remaining <= 0:
++					raise _InitTargetLockTimeout(
++						f"timed out waiting for init transaction lock {self.digest}"
++					)
++				time.sleep(min(self._POLL_INTERVAL, remaining))
++		except BaseException:
++			os.close(file_descriptor)
++			raise
++		self._file_descriptor = file_descriptor
++		try:
++			self.revalidate()
++		except BaseException:
++			self._file_descriptor = None
++			os.close(file_descriptor)
++			raise
++		return self
++
++	def revalidate(self):
++		if self._file_descriptor is None:
++			raise RuntimeError("init transaction lock is not acquired")
++		existing_ancestors = _real_existing_ancestors(self.lock_path.parent)
++		if existing_ancestors[-1] != self.lock_path.parent:
++			raise _UnsafeInitLockError("init lock parent is no longer reachable")
++		if self._directory_snapshot(self.lock_path.parent) != self._directory_identity:
++			raise _UnsafeInitLockError("init lock parent identity changed")
++
++		path_metadata = self._validate_lock_leaf(self.lock_path)
++		descriptor_metadata = os.fstat(self._file_descriptor)
++		if (
++			path_metadata is None
++			or not stat.S_ISREG(descriptor_metadata.st_mode)
++			or (descriptor_metadata.st_dev, descriptor_metadata.st_ino)
++			!= (path_metadata.st_dev, path_metadata.st_ino)
++		):
++			raise _UnsafeInitLockError("init transaction lock identity changed")
++		if self._existing_lock_paths() != [self.lock_path]:
++			raise _AmbiguousInitLockError(
++				"multiple persistent init transaction locks exist for one target"
++			)
++
++	def release(self):
++		if self._file_descriptor is None:
++			raise RuntimeError("init transaction lock is not acquired")
++		file_descriptor = self._file_descriptor
++		self._file_descriptor = None
++		try:
++			if os.name == "posix":
++				import fcntl
++
++				fcntl.flock(file_descriptor, fcntl.LOCK_UN)
++			else:
++				import msvcrt
++
++				os.lseek(file_descriptor, 0, os.SEEK_SET)
++				msvcrt.locking(file_descriptor, msvcrt.LK_UNLCK, 1)
++		finally:
++			os.close(file_descriptor)
++
++	def __enter__(self):
++		return self.acquire()
++
++	def __exit__(self, exc_type, exc_value, traceback):
++		self.release()
++
++
++def _rmdir_owned_empty(safe_path):
++	"""Remove an init-owned directory only while it is empty and unchanged."""
++	safe_path.revalidate()
++	identity = safe_path.identity
++	if identity is None or not stat.S_ISDIR(identity.mode):
++		raise _UnsafeInitRollbackError(
++			f"rollback path is not an owned directory: {safe_path.path}"
++		)
++
++	metadata = safe_path.path.lstat()
++	if (
++		stat.S_ISLNK(metadata.st_mode)
++		or (os.name == "nt" and _is_windows_reparse_point(metadata))
++		or not stat.S_ISDIR(metadata.st_mode)
++		or not identity.matches(metadata)
++	):
++		raise _UnsafeInitRollbackError(
++			f"owned directory identity changed before rollback: {safe_path.path}"
++		)
++
++	with os.scandir(safe_path.path) as entries:
++		if next(entries, None) is not None:
++			raise _UnsafeInitRollbackError(
++				f"owned directory is not empty: {safe_path.path}"
++			)
++
++	# Recheck after observing emptiness so a replacement cannot inherit ownership.
++	metadata = safe_path.path.lstat()
++	if (
++		stat.S_ISLNK(metadata.st_mode)
++		or (os.name == "nt" and _is_windows_reparse_point(metadata))
++		or not stat.S_ISDIR(metadata.st_mode)
++		or not identity.matches(metadata)
++	):
++		raise _UnsafeInitRollbackError(
++			f"owned directory identity changed before removal: {safe_path.path}"
++		)
++
++	os.rmdir(safe_path.path)
++
++
+ @click.command("init", help="Initialize a new bench instance in the specified path")
+ @click.argument("path")
+ @click.option(
+@@ -48,7 +388,7 @@ import click
+ @click.option(
+ 	"--rollback/--no-rollback",
+ 	default=None,
+-	help="Remove the bench directory if initialization fails. Asks if not set.",
++	help="Remove only empty directories created by this init on failure. Asks if not set.",
+ )
+ def init(
+ 	path,
+@@ -68,55 +408,226 @@ def init(
+ 	dev=False,
+ 	rollback=None,
+ ):
+-	import os
+-
+ 	from bench.utils import log
++	from bench.utils.paths import SafePath
+ 	from bench.utils.system import init
+ 
+-	if not ignore_exist and os.path.exists(path):
+-		log(f"Bench instance already exists at {path}", level=2)
+-		return
+-
+-	try:
+-		init(
+-			path,
+-			apps_path=apps_path,  # can be used from --config flag? Maybe config file could have more info?
+-			no_procfile=no_procfile,
+-			no_backups=no_backups,
+-			frappe_path=frappe_path,
+-			frappe_branch=frappe_branch,
+-			install_app=install_app,
+-			clone_from=clone_from,
+-			skip_redis_config_generation=skip_redis_config_generation,
+-			clone_without_update=clone_without_update,
+-			skip_assets=skip_assets,
+-			python=python,
+-			verbose=verbose,
+-			dev=dev,
+-		)
+-		log(f"Bench {path} initialized", level=1)
+-	except SystemExit:
+-		raise
+-	except Exception:
+-		import shutil
+-		import time
+-
+-		from bench.utils import get_traceback
+-
+-		# add a sleep here so that the traceback of other processes doesnt overlap with the prompts
+-		time.sleep(1)
+-		print(get_traceback())
+-
+-		log(f"There was a problem while creating {path}", level=2)
+-		if rollback is None:
+-			rollback = click.confirm("Do you want to rollback these changes?")
+-
+-		if not rollback:
+-			raise click.Abort()
+-
+-		log(f'Rolling back Bench "{path}"')
+-		if os.path.exists(path):
+-			shutil.rmtree(path)
++	with _InitTargetLock(path) as transaction_lock:
++		target_path = transaction_lock.target_path
++		root_existed_before = False
++		created_parent_directories = []
++		target = None
++		created_root = None
++		state_changed = False
++		initialization_entered = False
++
++		try:
++			# The transaction lock must be held before this first existence check.
++			transaction_lock.revalidate()
++			root_existed_before = os.path.lexists(target_path)
++
++			if not ignore_exist and root_existed_before:
++				log(f"Bench instance already exists at {path}", level=2)
++				return
++
++			if not root_existed_before:
++				missing_parents = []
++				parent = target_path.parent
++				while not os.path.lexists(parent):
++					missing_parents.append(parent)
++					if parent.parent == parent:
++						raise FileNotFoundError(
++							f"No existing parent for Bench path: {target_path}"
++						)
++					parent = parent.parent
++
++				for missing_parent in reversed(missing_parents):
++					parent_target = SafePath.root_argument(
++						missing_parent, must_exist=False
++					)
++					parent_target.revalidate()
++					transaction_lock.revalidate()
++					os.mkdir(parent_target.path)
++					state_changed = True
++					created_parent_directories.append(
++						SafePath.root_argument(parent_target.path)
++					)
++
++			target = SafePath.root_argument(
++				target_path, must_exist=root_existed_before
++			)
++			if not root_existed_before:
++				# Exclusive mkdir plus the retained inode proves root ownership.
++				target.revalidate()
++				transaction_lock.revalidate()
++				os.mkdir(target.path)
++				state_changed = True
++				target = SafePath.root_argument(target.path)
++				created_root = target
++
++			transaction_lock.revalidate()
++			initialization_entered = True
++			init(
++				os.fspath(target.path),
++				apps_path=apps_path,  # can be used from --config flag? Maybe config file could have more info?
++				no_procfile=no_procfile,
++				no_backups=no_backups,
++				frappe_path=frappe_path,
++				frappe_branch=frappe_branch,
++				install_app=install_app,
++				clone_from=clone_from,
++				skip_redis_config_generation=skip_redis_config_generation,
++				clone_without_update=clone_without_update,
++				skip_assets=skip_assets,
++				python=python,
++				verbose=verbose,
++				dev=dev,
++			)
++			transaction_lock.revalidate()
++			log(f"Bench {path} initialized", level=1)
++		except (Exception, SystemExit) as initialization_error:
++			from bench.utils import get_traceback
++
++			# Validation failures before any owned mutation need no rollback prompt.
++			if not state_changed and not initialization_entered:
++				raise
++
++			def record_rollback_note(error, message):
++				if add_note := getattr(error, "add_note", None):
++					add_note(message)
++				else:  # Python 3.10 has no BaseException.add_note().
++					log(message, level=2)
++
++			if isinstance(initialization_error, SystemExit) and (
++				initialization_error.code is None or initialization_error.code == 0
++			):
++				initialization_error.code = 1
++				record_rollback_note(
++					initialization_error,
++					"Initialization exited before completion; normalized to exit code 1.",
++				)
++
++			# Prevent traceback output from overlapping the rollback prompt.
++			time.sleep(1)
++			print(get_traceback())
++
++			log(f"There was a problem while creating {target_path}", level=2)
++			confirmation_failed = False
++			try:
++				rollback_requested = rollback
++				if rollback_requested is None:
++					rollback_requested = click.confirm(
++						"Do you want to rollback the changes that can be safely attributed to this init?"
++					)
++			except Exception as confirmation_error:
++				record_rollback_note(
++					initialization_error,
++					f"Rollback confirmation failed; partial state was preserved: {confirmation_error}",
++				)
++				rollback_requested = False
++				confirmation_failed = True
++
++			if rollback_requested:
++				rollback_lock_valid = True
++				try:
++					transaction_lock.revalidate()
++				except Exception as rollback_error:
++					rollback_lock_valid = False
++					record_rollback_note(
++						initialization_error,
++						f"Rollback incomplete because the transaction lock changed: {rollback_error}",
++					)
++					log(
++						f'Rollback incomplete: preserving partial state at "{target_path}" because the transaction lock changed.',
++						level=2,
++					)
++
++				if not rollback_lock_valid:
++					pass
++				elif root_existed_before and initialization_entered:
++					try:
++						target.revalidate()
++					except Exception as rollback_error:
++						record_rollback_note(
++							initialization_error,
++							f"Rollback incomplete because the pre-existing target identity changed: {rollback_error}",
++						)
++					record_rollback_note(
++						initialization_error,
++						"Rollback incomplete: the pre-existing Bench root and unjournaled entries were preserved.",
++					)
++					log(
++						f'Rollback incomplete: preserving pre-existing Bench directory "{target.path}" '
++						"and all contents; no new entries can be safely attributed without a journal.",
++						level=2,
++					)
++				else:
++					removed_entries = 0
++					rollback_incomplete = False
++					can_remove_parents = True
++					if created_root is not None:
++						try:
++							transaction_lock.revalidate()
++							log(
++								f'Checking newly created Bench directory "{created_root.path}" for safe rollback'
++							)
++							_rmdir_owned_empty(created_root)
++							removed_entries += 1
++						except Exception as rollback_error:
++							can_remove_parents = False
++							rollback_incomplete = True
++							record_rollback_note(
++								initialization_error,
++								f"Rollback incomplete; partial state was preserved: {rollback_error}",
++							)
++
++					if can_remove_parents:
++						for parent_target in reversed(created_parent_directories):
++							try:
++								transaction_lock.revalidate()
++								_rmdir_owned_empty(parent_target)
++								removed_entries += 1
++							except Exception as rollback_error:
++								rollback_incomplete = True
++								record_rollback_note(
++									initialization_error,
++									f"Rollback incomplete; partial state was preserved: {rollback_error}",
++								)
++								break
++
++					if state_changed and removed_entries == 0 and not rollback_incomplete:
++						rollback_incomplete = True
++						record_rollback_note(
++							initialization_error,
++							"Rollback incomplete; an owned setup entry could not be revalidated.",
++						)
++					if removed_entries:
++						entry_label = "entry" if removed_entries == 1 else "entries"
++						log(
++							f"Removed {removed_entries} {entry_label} created by this init"
++						)
++					if rollback_incomplete:
++						log(
++							f'Rollback incomplete: preserving remaining partial state near "{target_path}".',
++							level=2,
++						)
++			else:
++				if confirmation_failed:
++					log(
++						f'Rollback was not confirmed: preserving partial state at "{target_path}".',
++						level=2,
++					)
++				else:
++					record_rollback_note(
++						initialization_error,
++						"Rollback was declined; partial initialization state was preserved.",
++					)
++					log(
++						f'Rollback declined: preserving partial state at "{target_path}".',
++						level=2,
++					)
++
++			raise
+ 
+ 
+ @click.command("drop")
+diff --git a/bench/exceptions.py b/bench/exceptions.py
+index 6979863186979d40d4f3e4d7c61d740bd50d16cf..5c9e2179039be1310d7d61a198085a3a0c4aa356 100644
+--- a/bench/exceptions.py
++++ b/bench/exceptions.py
+@@ -1,3 +1,6 @@
++from collections.abc import Sequence
++
++
+ class InvalidBranchException(Exception):
+ 	pass
+ 
+@@ -38,3 +41,77 @@ class VersionNotFound(Exception):
+ 
+ class AppInstallationError(CommandFailedError):
+     pass
++
++
++class DependencyResolutionError(Exception):
++	"""Base class for safe, typed dependency-resolution failures."""
++
++	_safe_message = "dependency resolution failed"
++
++	def __init__(self):
++		super().__init__(self._safe_message)
++
++
++class DependencyTransportError(DependencyResolutionError):
++	"""Raised when dependency metadata cannot be transported."""
++
++	_safe_message = "dependency transport failed"
++
++
++class DependencyHTTPError(DependencyResolutionError):
++	"""Raised for a non-authentication HTTP failure."""
++
++	_safe_message = "dependency request returned an HTTP error"
++	_AUTHENTICATION_STATUSES = {401, 403}
++
++	@staticmethod
++	def _validated_status_code(status_code: int) -> int:
++		if isinstance(status_code, bool) or not isinstance(status_code, int):
++			raise TypeError("status_code must be an integer")
++		if not 100 <= status_code <= 599:
++			raise ValueError("status_code must be between 100 and 599")
++		return status_code
++
++	def __init__(self, status_code: int):
++		status_code = self._validated_status_code(status_code)
++		if status_code in self._AUTHENTICATION_STATUSES:
++			raise ValueError(
++				"401 and 403 must use DependencyAuthenticationError"
++			)
++		self.status_code = status_code
++		super().__init__()
++
++
++class DependencyAuthenticationError(DependencyHTTPError):
++	"""Raised for dependency HTTP authentication or authorization failure."""
++
++	_safe_message = "dependency authentication failed"
++
++	def __init__(self, status_code: int):
++		status_code = self._validated_status_code(status_code)
++		if status_code not in self._AUTHENTICATION_STATUSES:
++			raise ValueError("authentication status_code must be 401 or 403")
++		self.status_code = status_code
++		DependencyResolutionError.__init__(self)
++
++
++class DependencyParseError(DependencyResolutionError):
++	"""Raised when dependency metadata cannot be parsed."""
++
++	_safe_message = "dependency metadata parsing failed"
++
++
++class DependencyCycleError(DependencyResolutionError):
++	"""Raised when dependency traversal finds a cycle."""
++
++	_safe_message = "dependency cycle detected"
++
++	def __init__(self, path: Sequence[str]):
++		if isinstance(path, (str, bytes)) or not isinstance(path, Sequence):
++			raise TypeError("path must be a sequence of strings")
++		if not path:
++			raise ValueError("path must not be empty")
++		if not all(isinstance(component, str) for component in path):
++			raise TypeError("path must contain only strings")
++		self.path = tuple(path)
++		super().__init__()
+diff --git a/bench/tests/test_utils.py b/bench/tests/test_utils.py
+index 8d3a4d16207913bb777e3f857df601af9ab922b0..28aedd332cfbb5328ad347d62c77be294188432c 100644
+--- a/bench/tests/test_utils.py
++++ b/bench/tests/test_utils.py
+@@ -119,11 +119,11 @@ class TestUtils(unittest.TestCase):
+ 				"bench.utils.app.check_existing_dir", return_value=(True, "apps/my_app")
+ 			),
+ 			patch("bench.app.click.confirm", side_effect=AssertionError("prompted")),
+-			patch("bench.app.shutil.rmtree") as rmtree,
+ 		):
+-			install_resolved_deps(fake_bench, {"my_app": app}, overwrite=True)
++			with fake_bench.apps.mutation() as token:
++				install_resolved_deps(fake_bench, {"my_app": app}, overwrite=True, token=token)
+ 
+-		rmtree.assert_called_once_with("apps/my_app")
++		app.remove.assert_called_once_with(no_backup=True, token=token)
+ 		app.install_resolved_apps.assert_called_once()
+ 
+ 	def test_node_install_command(self):
+diff --git a/bench/utils/__init__.py b/bench/utils/__init__.py
+index c19329c375727ce9ad6761990c2ec35ec7bd9461..34ac7b93855e4122f45972164168c8137906816d 100644
+--- a/bench/utils/__init__.py
++++ b/bench/utils/__init__.py
+@@ -2,7 +2,6 @@
+ import json
+ import logging
+ import os
+-import re
+ import subprocess
+ import sys
+ import hashlib
+@@ -24,6 +23,7 @@ from bench.exceptions import (
+ 	CommandFailedError,
+ 	InvalidRemoteException,
+ )
++from bench.utils.process import format_argv, redact_argv, run_checked, run_process
+ 
+ logger = logging.getLogger(PROJECT_NAME)
+ paths_in_app = ("hooks.py", "modules.txt", "patches.txt")
+@@ -96,14 +96,19 @@ def is_valid_frappe_branch(frappe_path: str, frappe_branch: str):
+ 	g = Git()
+ 
+ 	if frappe_branch:
++		remote_failed = False
+ 		try:
+ 			res = g.ls_remote("--heads", "--tags", frappe_path, frappe_branch)
+-			if not res:
+-				raise InvalidRemoteException(
+-					f"Invalid branch or tag: {frappe_branch} for the remote {frappe_path}"
+-				)
+-		except GitCommandError as e:
+-			raise InvalidRemoteException(f"Invalid frappe path: {frappe_path}") from e
++		except GitCommandError:
++			remote_failed = True
++		if remote_failed:
++			raise InvalidRemoteException(
++				"Unable to validate the Frappe Git remote"
++			)
++		if not res:
++			raise InvalidRemoteException(
++				"Requested Frappe branch or tag was not found"
++			)
+ 
+ 
+ def log(message, level=0, no_log=False, stderr=False):
+@@ -172,20 +177,15 @@ def pause_exec(seconds=10):
+ 
+ 
+ def exec_cmd(cmd, cwd=".", env=None, _raise=True):
+-	if env:
+-		env.update(os.environ.copy())
+-
+-	click.secho(f"$ {cmd}", fg="bright_black")
+-
+-	cwd_info = f"cd {cwd} && " if cwd != "." else ""
+-	cmd_log = f"{cwd_info}{cmd}"
+-	logger.debug(cmd_log)
+-	spl_cmd = split(cmd)
+-	return_code = subprocess.call(spl_cmd, cwd=cwd, universal_newlines=True, env=env)
++	argv = split(cmd) if isinstance(cmd, str) else list(cmd)
++	result = run_process(argv, cwd=cwd, env=env, check=False, display=True)
++	return_code = result.returncode
+ 	if return_code:
+-		logger.warning(f"{cmd_log} executed with exit code {return_code}")
+ 		if _raise:
+-			raise CommandFailedError(cmd) from subprocess.CalledProcessError(return_code, cmd)
++			safe_argv = redact_argv(argv)
++			raise CommandFailedError(format_argv(safe_argv)) from subprocess.CalledProcessError(
++				return_code, safe_argv
++			)
+ 	return return_code
+ 
+ 
+@@ -252,17 +252,33 @@ def get_git_version() -> float:
+ 
+ 
+ def get_cmd_output(cmd, cwd=".", _raise=True):
+-	output = ""
+-	try:
+-		output = subprocess.check_output(
+-			cmd, cwd=cwd, shell=True, stderr=subprocess.PIPE, encoding="utf-8"
+-		).strip()
+-	except subprocess.CalledProcessError as e:
+-		if e.output:
+-			output = e.output
+-		elif _raise:
+-			raise
+-	return output
++	# Public string commands historically support shell syntax. Keep that path for
++	# compatibility while new callers use argv and the shell-free runner below.
++	if isinstance(cmd, str):
++		output = ""
++		try:
++			output = subprocess.check_output(
++				cmd,
++				cwd=cwd,
++				shell=True,
++				stderr=subprocess.PIPE,
++				encoding="utf-8",
++			).strip()
++		except subprocess.CalledProcessError as error:
++			if error.output:
++				output = error.output
++			elif _raise:
++				raise
++		return output
++
++	argv = list(cmd)
++	result = run_process(
++		argv,
++		cwd=cwd,
++		capture_output=True,
++		check=_raise,
++	)
++	return (result.stdout or "").strip()
+ 
+ 
+ def is_root():
+@@ -362,7 +378,7 @@ def run_playbook(playbook_name, extra_vars=None, tag=None):
+ 	if tag:
+ 		args.extend(["-t", tag])
+ 
+-	subprocess.check_call(args, cwd=os.path.join(bench.__path__[0], "playbooks"))
++	run_checked(args, cwd=os.path.join(bench.__path__[0], "playbooks"))
+ 
+ 
+ def find_benches(directory: str = None) -> List:
+@@ -489,9 +505,13 @@ def fetch_details_from_tag(
+ 
+ 
+ def is_git_url(url: str) -> bool:
+-	# modified to allow without the tailing .git from https://github.com/jonschlinkert/is-git-url.git
+-	pattern = r"(?:git|ssh|https?|\w*@[-\w.]+):(\/\/)?(.*?)(\.git)?(\/?|\#[-\d\w._]+?)$"
+-	return bool(re.match(pattern, url))
++	from bench.utils.git import GitUrlParseError, parse_git_url
++
++	try:
++		parse_git_url(url)
++	except GitUrlParseError:
++		return False
++	return True
+ 
+ 
+ def drop_privileges(uid_name="nobody", gid_name="nogroup"):
+diff --git a/bench/utils/app.py b/bench/utils/app.py
+index b73373ae14cef43f664f6f62e67054c18a75405d..1f906963dd0b98711528573274b6b7cf83957414 100644
+--- a/bench/utils/app.py
++++ b/bench/utils/app.py
+@@ -3,6 +3,7 @@ import ast
+ import os
+ import pathlib
+ import re
++import stat
+ import subprocess
+ import sys
+ import warnings
+@@ -14,11 +15,36 @@ from bench.app import get_repo_dir
+ # imports - module imports
+ from bench.exceptions import (
+ 	AppInstallationError,
+-	CommandFailedError,
++	DependencyAuthenticationError,
++	DependencyHTTPError,
++	DependencyParseError,
++	DependencyTransportError,
+ 	InvalidBranchException,
+ 	InvalidRemoteException,
+ 	VersionNotFound,
+ )
++from bench.utils.process import ProcessExecutionError, run_checked
++from bench.utils.paths import SafePath, UnsafePathError
++
++
++_DISTRIBUTION_NAME = re.compile(
++	r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
++)
++
++
++def _validated_git_branch(branch: str, *, cwd: str) -> str:
++	if not isinstance(branch, str) or not branch:
++		raise ValueError("Git branch name is invalid")
++	if branch == "HEAD":
++		return branch
++	result = run_checked(
++		["git", "check-ref-format", "--branch", branch],
++		capture_output=True,
++		cwd=cwd,
++	)
++	if result.stdout.splitlines() != [branch]:
++		raise ValueError("Git branch name is invalid")
++	return branch
+ 
+ 
+ def is_version_upgrade(app="frappe", bench_path=".", branch=None):
+@@ -144,25 +170,39 @@ def get_upstream_version(app, branch=None, bench_path="."):
+ 		branch = get_current_branch(app, bench_path=bench_path)
+ 
+ 	try:
+-		subprocess.call(
+-			f"git fetch --depth=1 --no-tags upstream {branch}", shell=True, cwd=repo_dir
++		branch = _validated_git_branch(branch, cwd=repo_dir)
++		run_checked(
++			[
++				"git",
++				"fetch",
++				"--depth=1",
++				"--no-tags",
++				"--",
++				"upstream",
++				branch,
++			],
++			cwd=repo_dir,
+ 		)
+-	except CommandFailedError:
+-		raise InvalidRemoteException(f"Failed to fetch from remote named upstream for {app}")
++	except (ProcessExecutionError, ValueError):
++		raise InvalidRemoteException(
++			f"Failed to fetch from remote named upstream for {app}"
++		) from None
+ 
+ 	try:
+-		contents = subprocess.check_output(
+-			f"git show upstream/{branch}:{app}/__init__.py",
+-			shell=True,
++		contents = run_checked(
++			[
++				"git",
++				"show",
++				f"refs/remotes/upstream/{branch}:{app}/__init__.py",
++			],
++			capture_output=True,
++			merge_stderr=True,
+ 			cwd=repo_dir,
+-			stderr=subprocess.STDOUT,
+-		)
+-		contents = contents.decode("utf-8")
+-	except subprocess.CalledProcessError as e:
+-		if b"Invalid object" in e.output:
++		).stdout
++	except ProcessExecutionError as error:
++		if "Invalid object" in (error.output or ""):
+ 			return None
+-		else:
+-			raise
++		raise
+ 	return get_version_from_string(contents)
+ 
+ 
+@@ -183,33 +223,145 @@ def get_current_branch(app, bench_path="."):
+ @lru_cache(maxsize=5)
+ def get_required_deps(org, name, branch, deps="hooks.py"):
+ 	import base64
++	import binascii
+ 
+ 	import requests
+ 
+ 	git_api_url = f"https://api.github.com/repos/{org}/{name}/contents/{name}/{deps}"
+ 	params = {"ref": branch or "develop"}
+-	res = requests.get(url=git_api_url, params=params).json()
+-
+-	if "message" in res:
+-		git_url = (
+-			f"https://raw.githubusercontent.com/{org}/{name}/{params['ref']}/{name}/{deps}"
++	transport_failed = False
++	try:
++		response = requests.get(
++			url=git_api_url,
++			params=params,
++			timeout=(5, 30),
+ 		)
+-		return requests.get(git_url).text
++	except requests.RequestException:
++		transport_failed = True
++	if transport_failed:
++		raise DependencyTransportError() from None
++
++	status_code = response.status_code
++	if (
++		isinstance(status_code, bool)
++		or not isinstance(status_code, int)
++		or not 100 <= status_code <= 599
++	):
++		raise DependencyParseError() from None
++	if status_code in (401, 403):
++		raise DependencyAuthenticationError(status_code) from None
++	if not 200 <= status_code < 300:
++		raise DependencyHTTPError(status_code) from None
++
++	parse_failed = False
++	try:
++		payload = response.json()
++	except (TypeError, ValueError):
++		parse_failed = True
++	if parse_failed:
++		raise DependencyParseError() from None
+ 
+-	return base64.decodebytes(res["content"].encode()).decode()
++	try:
++		if not isinstance(payload, dict) or payload.get("encoding") != "base64":
++			raise ValueError
++		encoded = payload["content"]
++		if not isinstance(encoded, str):
++			raise TypeError
++		compact = "".join(encoded.split()).encode("ascii")
++		contents = base64.b64decode(compact, validate=True).decode("utf-8")
++	except (
++		binascii.Error,
++		KeyError,
++		TypeError,
++		UnicodeError,
++		ValueError,
++	):
++		parse_failed = True
++	if parse_failed:
++		raise DependencyParseError() from None
++	return contents
+ 
+ 
+ def required_apps_from_hooks(required_deps: str, local: bool = False) -> List:
+-	import ast
+-
+-	required_apps_re = re.compile(r"required_apps\s+=\s+(.*)")
+-
+ 	if local:
+-		required_deps = pathlib.Path(required_deps).read_text()
+-
+-	_req_apps_tag = required_apps_re.search(required_deps)
+-	req_apps_tag = _req_apps_tag[1]
+-	return ast.literal_eval(req_apps_tag)
++		read_failed = False
++		decode_failed = False
++		try:
++			required_deps = pathlib.Path(required_deps).read_text(encoding="utf-8")
++		except OSError:
++			read_failed = True
++		except UnicodeError:
++			decode_failed = True
++		if read_failed:
++			raise DependencyTransportError() from None
++		if decode_failed:
++			raise DependencyParseError() from None
++	if not isinstance(required_deps, str):
++		raise DependencyParseError() from None
++
++	parse_failed = False
++	try:
++		tree = ast.parse(required_deps)
++	except (SyntaxError, TypeError, ValueError):
++		parse_failed = True
++	if parse_failed:
++		raise DependencyParseError() from None
++
++	values = []
++	found_statements = set()
++	try:
++		for statement in tree.body:
++			value_node = None
++			if isinstance(statement, ast.Assign) and any(
++				isinstance(target, ast.Name) and target.id == "required_apps"
++				for target in statement.targets
++			):
++				value_node = statement.value
++			elif (
++				isinstance(statement, ast.AnnAssign)
++				and isinstance(statement.target, ast.Name)
++				and statement.target.id == "required_apps"
++			):
++				value_node = statement.value
++			elif (
++				isinstance(statement, ast.AugAssign)
++				and isinstance(statement.target, ast.Name)
++				and statement.target.id == "required_apps"
++			):
++				if not isinstance(statement.op, ast.Add):
++					raise ValueError
++				value_node = statement.value
++
++			if value_node is None:
++				continue
++			found_statements.add(id(statement))
++			literal = ast.literal_eval(value_node)
++			if not isinstance(literal, (list, tuple)) or not all(
++				isinstance(item, str) and item for item in literal
++			):
++				raise ValueError
++			if isinstance(statement, (ast.Assign, ast.AnnAssign)):
++				values = list(literal)
++			else:
++				values.extend(literal)
++
++		for node in ast.walk(tree):
++			if id(node) in found_statements:
++				continue
++			if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and any(
++				isinstance(target, ast.Name) and target.id == "required_apps"
++				for target in (
++					node.targets
++					if isinstance(node, ast.Assign)
++					else (node.target,)
++				)
++			):
++				raise ValueError
++	except (TypeError, ValueError):
++		parse_failed = True
++	if parse_failed:
++		raise DependencyParseError() from None
++	return values
+ 
+ 
+ def get_remote(app, bench_path="."):
+@@ -240,29 +392,76 @@ def get_app_name_from_setup(contents: str) -> str | None:
+ 						return kwarg.value.value
+ 
+ 
+-def get_app_name(bench_path: str, folder_name: str) -> str:
++def _validate_distribution_name(value) -> str:
++	if not isinstance(value, str) or _DISTRIBUTION_NAME.fullmatch(value) is None:
++		raise AppInstallationError("App package name is invalid")
++	return value
++
++
++def get_app_name(
++	bench_path: str,
++	folder_name: str,
++	*,
++	bench_apps=None,
++	token=None,
++) -> str:
+ 	"""Retrieves `name` attribute of app - equivalent to distribution name
+ 	of python package. Fetches from pyproject.toml, setup.cfg or setup.py
+ 	whichever defines it in that order.
+ 	"""
++	if token is not None and bench_apps is None:
++		raise TypeError("bench_apps is required when borrowing a mutation token")
++	if bench_apps is None:
++		from bench.bench import Bench
++
++		bench_apps = Bench(bench_path).apps
++	bound_name = os.fspath(bench_apps.bench.name)
++	root_argument = getattr(
++		bench_apps.bench, "_root_argument", os.path.abspath(bound_name)
++	)
++	root = SafePath.root_argument(root_argument)
++	if os.fspath(bench_path) != bound_name:
++		try:
++			candidate = SafePath.root_argument(bench_path)
++		except (OSError, UnsafePathError):
++			raise ValueError(
++				"bench_path must identify the supplied BenchApps"
++			) from None
++		if candidate.path != root.path:
++			raise ValueError("bench_path must identify the supplied BenchApps")
++	if token is None:
++		with bench_apps.mutation() as owned_token:
++			return get_app_name(
++				bench_path,
++				folder_name,
++				bench_apps=bench_apps,
++				token=owned_token,
++			)
++	bench_apps.validate_mutation_token(token=token)
++
+ 	app_name = None
+-	apps_path = os.path.join(os.path.abspath(bench_path), "apps")
++	apps_root = SafePath.child_component(root, "apps")
++	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
++		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
++	source = SafePath.child_component(apps_root, folder_name)
++	if source.identity is None or not stat.S_ISDIR(source.identity.mode):
++		raise ValueError(f"App path is not a directory: {source.path}")
+ 
+-	config_py_path = os.path.join(apps_path, folder_name, "setup.cfg")
+-	setup_py_path = os.path.join(apps_path, folder_name, "setup.py")
++	config_py_path = os.path.join(source.path, "setup.cfg")
++	setup_py_path = os.path.join(source.path, "setup.py")
+ 
+-	pyproject_path = os.path.join(apps_path, folder_name, "pyproject.toml")
++	pyproject_path = os.path.join(source.path, "pyproject.toml")
+ 	pyproject = get_pyproject(pyproject_path)
+ 	if pyproject:
+ 		app_name = pyproject.get("project", {}).get("name")
+ 
+-	if not app_name and os.path.exists(config_py_path):
++	if app_name is None and os.path.exists(config_py_path):
+ 		from setuptools.config import read_configuration
+ 
+ 		config = read_configuration(config_py_path)
+ 		app_name = config.get("metadata", {}).get("name")
+ 
+-	if not app_name:
++	if app_name is None:
+ 		# retrieve app name from setup.py as fallback
+ 		with open(setup_py_path, "rb") as f:
+ 			warnings.warn(
+@@ -272,14 +471,25 @@ def get_app_name(bench_path: str, folder_name: str) -> str:
+ 			)
+ 			app_name = get_app_name_from_setup(f.read().decode("utf-8"))
+ 
+-	if not app_name:
++	if app_name is None:
+ 		raise AppInstallationError(
+ 			"Could not determine the package name. Checked pyproject.toml, setup.cfg, and setup.py."
+ 		)
++	app_name = _validate_distribution_name(app_name)
+ 
+-
+-	if app_name and folder_name != app_name:
+-		os.rename(os.path.join(apps_path, folder_name), os.path.join(apps_path, app_name))
++	if folder_name != app_name:
++		destination = SafePath.child_component(
++			apps_root,
++			app_name,
++			must_exist=False,
++		)
++		if destination.exists:
++			raise FileExistsError(f"App destination already exists: {destination.path}")
++		bench_apps.validate_mutation_token(token=token)
++		source.revalidate()
++		destination.revalidate()
++		os.rename(source.path, destination.path)
++		bench_apps.validate_mutation_token(token=token)
+ 		return app_name
+ 
+ 	return folder_name
+@@ -296,9 +506,21 @@ def get_pyproject(pyproject_path: str) -> Optional[dict]:
+ 
+ 
+ def check_existing_dir(bench_path, repo_name):
+-	cloned_path = os.path.join(bench_path, "apps", repo_name)
+-	dir_already_exists = os.path.isdir(cloned_path)
+-	return dir_already_exists, cloned_path
++	root = SafePath.root_argument(bench_path)
++	apps_root = SafePath.child_component(root, "apps")
++	if apps_root.identity is None or not stat.S_ISDIR(apps_root.identity.mode):
++		raise ValueError(f"Bench apps path is not a directory: {apps_root.path}")
++	cloned_path = SafePath.child_component(
++		apps_root,
++		repo_name,
++		must_exist=False,
++		allow_leaf_symlink=True,
++	)
++	dir_already_exists = cloned_path.exists and (
++		cloned_path.leaf_is_symlink
++		or stat.S_ISDIR(cloned_path.identity.mode)
++	)
++	return dir_already_exists, os.fspath(cloned_path.path)
+ 
+ 
+ def get_current_version(app, bench_path="."):
+diff --git a/easy-install.py b/easy-install.py
+index 679adc3d1b4f34fd275825e88790d7e27e90a18d..96cec069d665925b03e4c8031464c2af8784b817 100755
+--- a/easy-install.py
++++ b/easy-install.py
+@@ -9,9 +9,11 @@ import shutil
+ import subprocess
+ import sys
+ import time
++import unicodedata
+ import urllib.request
+ from shutil import move, unpack_archive, which
+-from typing import Dict, List, Optional, Tuple
++from typing import Dict, List, Optional, Sequence, Tuple
++from urllib.parse import unquote_plus, urlsplit, urlunsplit
+ 
+ logging.basicConfig(
+     filename="easy-install.log",
+@@ -21,6 +23,182 @@ logging.basicConfig(
+ )
+ 
+ 
++_REDACTED = "<redacted>"
++_SENSITIVE_OPTION_PARTS = {
++    "credential",
++    "credentials",
++    "passwd",
++    "password",
++    "secret",
++    "token",
++}
++_SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
++_SENSITIVE_COMPACT_SUFFIXES = _SENSITIVE_OPTION_PARTS | {
++    "accesskey",
++    "accesstoken",
++    "apikey",
++    "apitoken",
++    "authtoken",
++    "bearertoken",
++    "clientsecret",
++    "idtoken",
++    "oauthtoken",
++    "privatekey",
++    "refreshtoken",
++    "secretkey",
++}
++_KNOWN_POSITIONAL_SECRETS = {
++    "set-admin-password": (0,),
++    "set-password": (1,),
++}
++_URL_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
++
++
++def _is_sensitive_name(name: str) -> bool:
++    normalized = name.lstrip("-").replace("_", "-")
++    normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", normalized)
++    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", normalized).casefold()
++    parts = set(filter(None, normalized.split("-")))
++    compact = normalized.replace("-", "")
++    return (
++        bool(parts & _SENSITIVE_OPTION_PARTS)
++        or any(key_option in normalized for key_option in _SENSITIVE_KEY_OPTIONS)
++        or any(compact.endswith(suffix) for suffix in _SENSITIVE_COMPACT_SUFFIXES)
++    )
++
++
++def _escape_control_characters(value: str) -> str:
++    def escape(character: str) -> str:
++        if unicodedata.category(character)[0] != "C":
++            return character
++        codepoint = ord(character)
++        if character == "\n":
++            return r"\n"
++        if character == "\r":
++            return r"\r"
++        if character == "\t":
++            return r"\t"
++        if codepoint <= 0xFF:
++            return f"\\x{codepoint:02x}"
++        if codepoint <= 0xFFFF:
++            return f"\\u{codepoint:04x}"
++        return f"\\U{codepoint:08x}"
++
++    return "".join(escape(character) for character in value)
++
++
++def _redact_query_like(value: str) -> str:
++    if not value:
++        return value
++    decoded = unquote_plus(value)
++    if ";" in value or ";" in decoded:
++        return _REDACTED
++    if "=" not in value:
++        return _REDACTED if "=" in decoded else value
++    if decoded.count("&") != value.count("&") or decoded.count("=") != value.count(
++        "="
++    ):
++        return _REDACTED
++
++    redacted_parts = []
++    for part in value.split("&"):
++        if "=" not in part:
++            return _REDACTED
++        key, part_value = part.split("=", 1)
++        if not key:
++            return _REDACTED
++        if _is_sensitive_name(unquote_plus(key)):
++            part_value = _REDACTED
++        redacted_parts.append(f"{key}={part_value}")
++    return "&".join(redacted_parts)
++
++
++def _redact_url(value: str) -> str:
++    prefix_length = 0
++    for character in value:
++        if not character.isspace() and unicodedata.category(character)[0] != "C":
++            break
++        prefix_length += 1
++    if prefix_length and _URL_SCHEME_PREFIX.match(value[prefix_length:]):
++        return _REDACTED
++    if not _URL_SCHEME_PREFIX.match(value):
++        return value
++    try:
++        parts = urlsplit(value)
++        hostname = parts.hostname
++    except ValueError:
++        return _REDACTED
++    if not parts.scheme or not parts.netloc or not hostname:
++        return _REDACTED
++
++    netloc = parts.netloc
++    if "@" in netloc:
++        _userinfo, host = netloc.rsplit("@", 1)
++        netloc = f"{_REDACTED}@{host}"
++
++    return urlunsplit(
++        (
++            parts.scheme,
++            netloc,
++            parts.path,
++            _redact_query_like(parts.query),
++            _redact_query_like(parts.fragment),
++        )
++    )
++
++
++def _redact_argv(argv: Sequence[str]) -> List[str]:
++    """Return a display-only argv copy using Bench's standalone-safe subset."""
++    redacted = list(argv)
++    original = redacted.copy()
++    index = 0
++    while index < len(redacted):
++        token = redacted[index]
++        if token.startswith("--") and "=" in token:
++            option, value = token.split("=", 1)
++            if _is_sensitive_name(option):
++                value = _REDACTED
++            else:
++                value = _redact_url(value)
++            redacted[index] = f"{option}={value}"
++        elif token.startswith("--") and _is_sensitive_name(token):
++            if index + 1 < len(redacted):
++                redacted[index + 1] = _REDACTED
++                index += 1
++        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
++            name, value = token.split("=", 1)
++            redacted[index] = (
++                f"{name}={_REDACTED}"
++                if _is_sensitive_name(name)
++                else f"{name}={_redact_url(value)}"
++            )
++        else:
++            redacted[index] = _redact_url(token)
++        index += 1
++
++    for command_index, token in enumerate(original):
++        command = token.replace("_", "-").casefold()
++        for offset in _KNOWN_POSITIONAL_SECRETS.get(command, ()):
++            secret_index = command_index + offset + 1
++            if secret_index < len(redacted):
++                redacted[secret_index] = _REDACTED
++
++    return [_escape_control_characters(token) for token in redacted]
++
++
++def _format_process_failure(
++    operation: str, argv: Sequence[str], error: BaseException
++) -> str:
++    details = [_escape_control_characters(operation)]
++    if (
++        isinstance(error, subprocess.CalledProcessError)
++        and type(error.returncode) is int
++    ):
++        details.append(f"exit status {error.returncode}")
++    details.append(f"argv={_redact_argv(argv)!r}")
++    return "; ".join(details)
++
++
+ def cprint(*args, level: int = 1):
+     """
+     logs colorful messages
+@@ -633,11 +811,29 @@ def create_site(
+         subprocess.run(
+             command,
+             check=True,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++        )
++    except subprocess.CalledProcessError as error:
++        returncode = (
++            error.returncode
++            if type(error.returncode) is int and error.returncode != 0
++            else 1
+         )
++    except OSError:
++        returncode = 1
++    else:
+         logging.info("New site creation completed")
+-    except Exception as e:
+-        logging.error(f"Bench site creation failed for {sitename}", exc_info=True)
+-        cprint(f"Bench Site creation failed for {sitename}\n", e)
++        return None
++
++    failure = _format_process_failure(
++        "Bench site creation failed",
++        command,
++        subprocess.CalledProcessError(returncode, []),
++    )
++    logging.error("%s", failure)
++    cprint(failure)
++    raise SystemExit(returncode) from None
+ 
+ 
+ def migrate_site(project: str):
