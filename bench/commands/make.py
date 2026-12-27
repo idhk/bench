@@ -385,6 +385,11 @@ def _rmdir_owned_empty(safe_path):
 	default=False,
 	help="Enable developer mode and install development dependencies.",
 )
+@click.option(
+	"--rollback/--no-rollback",
+	default=None,
+	help="Remove only empty directories created by this init on failure. Asks if not set.",
+)
 def init(
 	path,
 	apps_path,
@@ -401,6 +406,7 @@ def init(
 	python="python3",
 	install_app=None,
 	dev=False,
+	rollback=None,
 ):
 	from bench.utils import log
 	from bench.utils.paths import SafePath
@@ -508,9 +514,11 @@ def init(
 			log(f"There was a problem while creating {target_path}", level=2)
 			confirmation_failed = False
 			try:
-				rollback_requested = click.confirm(
-					"Do you want to rollback the changes that can be safely attributed to this init?"
-				)
+				rollback_requested = rollback
+				if rollback_requested is None:
+					rollback_requested = click.confirm(
+						"Do you want to rollback the changes that can be safely attributed to this init?"
+					)
 			except Exception as confirmation_error:
 				record_rollback_note(
 					initialization_error,
@@ -648,7 +656,12 @@ def drop(path):
 @click.argument("name", nargs=-1)  # Dummy argument for backward compatibility
 @click.argument("git-url")
 @click.option("--branch", default=None, help="branch to checkout")
-@click.option("--overwrite", is_flag=True, default=False)
+@click.option(
+	"--overwrite",
+	is_flag=True,
+	default=False,
+	help="Overwrite and reinstall apps that already exist, without a prompt",
+)
 @click.option("--skip-assets", is_flag=True, default=False, help="Do not build assets")
 @click.option(
 	"--soft-link",

@@ -47,6 +47,7 @@ from bench.utils import (
 from bench.utils.bench import (
 	build_assets,
 	get_env_cmd,
+	get_node_install_command,
 	install_python_dev_dependencies,
 )
 from bench.utils.process import format_safe_exception, redact_argv, run_checked
@@ -329,14 +330,14 @@ class AppMeta:
 				2. git@github.com:frappe/healthcare.git
 				3. frappe/healthcare@develop
 				4. healthcare
-				5. healthcare@develop, healthcare@v13.12.1
+				5. healthcare@develop, healthcare@v15.0.0
 
 		References for Version Identifiers:
 		 * https://www.python.org/dev/peps/pep-0440/#version-specifiers
 		 * https://docs.npmjs.com/about-semantic-versioning
 
 		class Healthcare(AppConfig):
-				dependencies = [{"frappe/erpnext": "~13.17.0"}]
+				dependencies = [{"frappe/erpnext": "~15.0.0"}]
 		"""
 		self.git_url = None
 		self._git_url_error = None
@@ -1315,6 +1316,7 @@ def get_app(
 				bench_path=bench_path,
 				skip_assets=skip_assets,
 				verbose=verbose,
+				overwrite=overwrite,
 				token=token,
 			)
 			return
@@ -1370,6 +1372,7 @@ def install_resolved_deps(
 	bench_path=".",
 	skip_assets=False,
 	verbose=False,
+	overwrite=False,
 	*,
 	token,
 ):
@@ -1433,7 +1436,7 @@ def install_resolved_deps(
 				fg="green" if is_compatible else "red",
 			)
 			app.update_app_state(token=token)
-			if click.confirm(
+			if overwrite or click.confirm(
 				f"Do you wish to clone and install the already installed {prefix}ompatible app"
 			):
 				click.secho(
@@ -1595,10 +1598,7 @@ def install_app(
 		)
 
 	if not using_cached and os.path.exists(os.path.join(app_path, "package.json")):
-		yarn_install = "yarn install --check-files"
-		if verbose:
-			yarn_install += " --verbose"
-		bench.run(yarn_install, cwd=app_path)
+		bench.run(get_node_install_command(app_path, verbose), cwd=app_path)
 
 	bench.apps.validate_mutation_token(token=token)
 	bench.apps.sync(
