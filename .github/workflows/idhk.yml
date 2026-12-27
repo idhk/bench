@@ -1,0 +1,31 @@
+name: IDHK optional hardening
+
+on:
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check the default installation
+        run: |
+          python -m pip install . "pytest>=9,<10"
+          cd "$RUNNER_TEMP"
+          python -c "import bench.cli, importlib.util; assert importlib.util.find_spec('bench.utils.state') is None"
+      - name: Prepare and test the optional build
+        run: python plugins/idhk/prepare.py "$RUNNER_TEMP/idhk-bench" --test
+      - name: Check the installed optional package
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m pip install --force-reinstall --no-deps ./idhk-bench
+          python -c "import bench.cli, bench.utils.state"

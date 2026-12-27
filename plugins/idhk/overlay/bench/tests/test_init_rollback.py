@@ -845,3 +845,26 @@ def test_existing_target_without_ignore_is_left_unchanged(tmp_path, monkeypatch)
     assert result.exit_code == 0
     assert calls == []
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize(
+    ("option", "populated", "preserved"),
+    [("--rollback", False, False), ("--rollback", True, True), ("--no-rollback", False, True)],
+)
+def test_explicit_rollback_respects_ownership(tmp_path, monkeypatch, option, populated, preserved):
+    target = tmp_path / "new-bench"
+    failure = RuntimeError("controlled initialization failure")
+
+    def fail(path, **kwargs):
+        if populated:
+            (Path(path) / "keep").write_text("data")
+        raise failure
+
+    monkeypatch.setattr("bench.utils.system.init", fail)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr("click.confirm", lambda *a, **kw: pytest.fail("unexpected prompt"))
+    result = CliRunner().invoke(init_command, [option, str(target)])
+    assert result.exception is failure
+    assert target.exists() is preserved
+    if populated:
+        assert (target / "keep").read_text() == "data"

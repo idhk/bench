@@ -557,3 +557,21 @@ def test_bench_file_lock_preserves_timeout_type_and_negative_contract(
 
 	with pytest.raises(error_type):
 		BenchFileLock(missing_bench, ".state.lock", timeout=timeout)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory descriptor semantics")
+def test_wsl_lock_never_creates_file_in_distinct_lowercase_directory(tmp_path, monkeypatch):
+	from types import SimpleNamespace
+
+	monkeypatch.chdir(tmp_path)
+	original = Path("Bench")
+	other = Path("bench")
+	original.mkdir()
+	if other.exists():
+		pytest.skip("requires case-sensitive storage")
+	other.mkdir()
+	monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(release="microsoft-WSL2"))
+	fd = files.open_lock_file(original / "test.lock", os.O_RDWR | os.O_CREAT)
+	os.close(fd)
+	assert (original / "test.lock").is_file()
+	assert not (other / "test.lock").exists()

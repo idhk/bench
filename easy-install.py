@@ -9,11 +9,9 @@ import shutil
 import subprocess
 import sys
 import time
-import unicodedata
 import urllib.request
 from shutil import move, unpack_archive, which
-from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from typing import Dict, List, Optional, Tuple
 
 logging.basicConfig(
     filename="easy-install.log",
@@ -21,182 +19,6 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-
-
-_REDACTED = "<redacted>"
-_SENSITIVE_OPTION_PARTS = {
-    "credential",
-    "credentials",
-    "passwd",
-    "password",
-    "secret",
-    "token",
-}
-_SENSITIVE_KEY_OPTIONS = {"access-key", "api-key", "private-key"}
-_SENSITIVE_COMPACT_SUFFIXES = _SENSITIVE_OPTION_PARTS | {
-    "accesskey",
-    "accesstoken",
-    "apikey",
-    "apitoken",
-    "authtoken",
-    "bearertoken",
-    "clientsecret",
-    "idtoken",
-    "oauthtoken",
-    "privatekey",
-    "refreshtoken",
-    "secretkey",
-}
-_KNOWN_POSITIONAL_SECRETS = {
-    "set-admin-password": (0,),
-    "set-password": (1,),
-}
-_URL_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-
-
-def _is_sensitive_name(name: str) -> bool:
-    normalized = name.lstrip("-").replace("_", "-")
-    normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", normalized)
-    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", normalized).casefold()
-    parts = set(filter(None, normalized.split("-")))
-    compact = normalized.replace("-", "")
-    return (
-        bool(parts & _SENSITIVE_OPTION_PARTS)
-        or any(key_option in normalized for key_option in _SENSITIVE_KEY_OPTIONS)
-        or any(compact.endswith(suffix) for suffix in _SENSITIVE_COMPACT_SUFFIXES)
-    )
-
-
-def _escape_control_characters(value: str) -> str:
-    def escape(character: str) -> str:
-        if unicodedata.category(character)[0] != "C":
-            return character
-        codepoint = ord(character)
-        if character == "\n":
-            return r"\n"
-        if character == "\r":
-            return r"\r"
-        if character == "\t":
-            return r"\t"
-        if codepoint <= 0xFF:
-            return f"\\x{codepoint:02x}"
-        if codepoint <= 0xFFFF:
-            return f"\\u{codepoint:04x}"
-        return f"\\U{codepoint:08x}"
-
-    return "".join(escape(character) for character in value)
-
-
-def _redact_query_like(value: str) -> str:
-    if not value:
-        return value
-    decoded = unquote_plus(value)
-    if ";" in value or ";" in decoded:
-        return _REDACTED
-    if "=" not in value:
-        return _REDACTED if "=" in decoded else value
-    if decoded.count("&") != value.count("&") or decoded.count("=") != value.count(
-        "="
-    ):
-        return _REDACTED
-
-    redacted_parts = []
-    for part in value.split("&"):
-        if "=" not in part:
-            return _REDACTED
-        key, part_value = part.split("=", 1)
-        if not key:
-            return _REDACTED
-        if _is_sensitive_name(unquote_plus(key)):
-            part_value = _REDACTED
-        redacted_parts.append(f"{key}={part_value}")
-    return "&".join(redacted_parts)
-
-
-def _redact_url(value: str) -> str:
-    prefix_length = 0
-    for character in value:
-        if not character.isspace() and unicodedata.category(character)[0] != "C":
-            break
-        prefix_length += 1
-    if prefix_length and _URL_SCHEME_PREFIX.match(value[prefix_length:]):
-        return _REDACTED
-    if not _URL_SCHEME_PREFIX.match(value):
-        return value
-    try:
-        parts = urlsplit(value)
-        hostname = parts.hostname
-    except ValueError:
-        return _REDACTED
-    if not parts.scheme or not parts.netloc or not hostname:
-        return _REDACTED
-
-    netloc = parts.netloc
-    if "@" in netloc:
-        _userinfo, host = netloc.rsplit("@", 1)
-        netloc = f"{_REDACTED}@{host}"
-
-    return urlunsplit(
-        (
-            parts.scheme,
-            netloc,
-            parts.path,
-            _redact_query_like(parts.query),
-            _redact_query_like(parts.fragment),
-        )
-    )
-
-
-def _redact_argv(argv: Sequence[str]) -> List[str]:
-    """Return a display-only argv copy using Bench's standalone-safe subset."""
-    redacted = list(argv)
-    original = redacted.copy()
-    index = 0
-    while index < len(redacted):
-        token = redacted[index]
-        if token.startswith("--") and "=" in token:
-            option, value = token.split("=", 1)
-            if _is_sensitive_name(option):
-                value = _REDACTED
-            else:
-                value = _redact_url(value)
-            redacted[index] = f"{option}={value}"
-        elif token.startswith("--") and _is_sensitive_name(token):
-            if index + 1 < len(redacted):
-                redacted[index + 1] = _REDACTED
-                index += 1
-        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
-            name, value = token.split("=", 1)
-            redacted[index] = (
-                f"{name}={_REDACTED}"
-                if _is_sensitive_name(name)
-                else f"{name}={_redact_url(value)}"
-            )
-        else:
-            redacted[index] = _redact_url(token)
-        index += 1
-
-    for command_index, token in enumerate(original):
-        command = token.replace("_", "-").casefold()
-        for offset in _KNOWN_POSITIONAL_SECRETS.get(command, ()):
-            secret_index = command_index + offset + 1
-            if secret_index < len(redacted):
-                redacted[secret_index] = _REDACTED
-
-    return [_escape_control_characters(token) for token in redacted]
-
-
-def _format_process_failure(
-    operation: str, argv: Sequence[str], error: BaseException
-) -> str:
-    details = [_escape_control_characters(operation)]
-    if (
-        isinstance(error, subprocess.CalledProcessError)
-        and type(error.returncode) is int
-    ):
-        details.append(f"exit status {error.returncode}")
-    details.append(f"argv={_redact_argv(argv)!r}")
-    return "; ".join(details)
 
 
 def cprint(*args, level: int = 1):
@@ -811,29 +633,11 @@ def create_site(
         subprocess.run(
             command,
             check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
-    except subprocess.CalledProcessError as error:
-        returncode = (
-            error.returncode
-            if type(error.returncode) is int and error.returncode != 0
-            else 1
-        )
-    except OSError:
-        returncode = 1
-    else:
         logging.info("New site creation completed")
-        return None
-
-    failure = _format_process_failure(
-        "Bench site creation failed",
-        command,
-        subprocess.CalledProcessError(returncode, []),
-    )
-    logging.error("%s", failure)
-    cprint(failure)
-    raise SystemExit(returncode) from None
+    except Exception as e:
+        logging.error(f"Bench site creation failed for {sitename}", exc_info=True)
+        cprint(f"Bench Site creation failed for {sitename}\n", e)
 
 
 def migrate_site(project: str):
